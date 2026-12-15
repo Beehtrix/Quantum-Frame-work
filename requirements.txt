@@ -19,3 +19,58 @@ pdfplumber
 # Deep learning technique (qai.build(type="neural_network"))
 torch
 torchvision
+
+# === Optional dependencies for v1.9.x features ===
+# Install only what you need; the framework works without these.
+
+# MCP tools (qai.mcp.advanced_tools)
+# - ChartTool uses matplotlib (already listed above)
+# - PDFTool uses reportlab for PDF generation
+reportlab           # pip install reportlab  (PDFTool)
+PyPDF2              # pip install PyPDF2  (PDFTool merge)
+
+# SSH tool (qai.mcp.advanced_tools.SSHService)
+paramiko            # pip install paramiko  (SSHService)
+
+# Cloud storage tool (qai.mcp.advanced_tools.CloudStorageService)
+boto3               # pip install boto3  (CloudStorageService for S3)
+
+# Process monitoring (qai.mcp.advanced_tools.ProcessTool.info)
+psutil              # pip install psutil  (ProcessTool info action)
+
+# Quantization (qai.quantization)
+# - GPTQ: auto-gptq
+# - AWQ: autoawq
+# - int4: bitsandbytes
+# - EXL2: exllamav2
+# These are NOT auto-installed (heavy + platform-specific).
+# Install per your quantization needs.
+
+# Federated learning (qai.federation)
+# - No extra deps needed (uses numpy + the core framework)
+
+# ONNX export/import (qai.core.onnx)
+onnx                # pip install onnx  (export_to_onnx)
+onnxruntime         # pip install onnxruntime  (load_onnx)
+
+# Tokenizers (qai.tokenizers)
+# - No extra deps needed (pure Python BPE/char/word tokenizers)
+# - For HuggingFace tokenizers: transformers
+transformers        # pip install transformers  (optional, for HF model loading)
+
+# Pretrained models (qai.pretrained)
+huggingface_hub     # pip install huggingface_hub  (download pretrained models)
+
+# C acceleration (qai.cbridge_ml)
+# - No extra deps needed! Uses gcc/clang + ctypes (already on most systems)
+# - The C code is compiled lazily on first call, cached to ~/.qai/cbridge_cache/
+# - Falls back to numpy if no compiler is available
+
+# Executable bundles (qai.executable_bundle)
+# - No extra deps needed (uses hashlib + hmac from stdlib)
+# - For production-grade AES, replace the XOR cipher with:
+#   cryptography      # pip install cryptography  (real AES-256)
+
+# MPC (qai.mpc)
+# - No extra deps needed (uses numpy + secrets from stdlib)
+

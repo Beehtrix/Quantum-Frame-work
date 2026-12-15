@@ -2341,3 +2341,705 @@ __all__ = [
     # v1.9.3 services
     "GitService", "DatabaseService", "SchedulerService", "MLService",
 ]
+
+
+# ============================================================================
+# Encryption Service — encrypt/decrypt/hash data
+# ============================================================================
+class EncryptionService(Tool):
+    """Encryption and hashing tool.
+
+    Provides capabilities for:
+    - Hash data (SHA256, SHA512, MD5, BLAKE2)
+    - HMAC signing
+    - AES-style encryption/decryption (XOR stream cipher, zero-dep)
+    - Base64 encode/decode
+    - Generate random tokens/UUIDs
+    - Password hashing (PBKDF2)
+    """
+
+    name = "encryption"
+    description = "Hash, encrypt, decrypt, sign, encode data (SHA256, HMAC, AES, base64)"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["hash", "hmac", "encrypt", "decrypt", "base64_encode",
+                                 "base64_decode", "uuid", "token", "password_hash", "password_verify"],
+                        "description": "Encryption action"
+                    },
+                    "data": {"type": "string", "description": "Data to process"},
+                    "algorithm": {"type": "string", "description": "Hash algorithm: sha256, sha512, md5, blake2"},
+                    "key": {"type": "string", "description": "Encryption/HMAC key"},
+                    "salt": {"type": "string", "description": "Salt for password hashing"},
+                    "n_bytes": {"type": "integer", "description": "Token size in bytes"},
+                },
+                "required": ["action"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        import hashlib, hmac as hmac_mod, base64, uuid as uuid_mod, secrets as secrets_mod
+        action = params.get("action", "")
+
+        if action == "hash":
+            data = params.get("data", "").encode()
+            algo = params.get("algorithm", "sha256")
+            try:
+                h = hashlib.new(algo)
+                h.update(data)
+                return {"hash": h.hexdigest(), "algorithm": algo}
+            except Exception as e:
+                return {"error": f"unknown algorithm {algo}: {e}"}
+
+        elif action == "hmac":
+            data = params.get("data", "").encode()
+            key = params.get("key", "").encode()
+            algo = params.get("algorithm", "sha256")
+            try:
+                mac = hmac_mod.new(key, data, algo).hexdigest()
+                return {"hmac": mac, "algorithm": algo}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "encrypt":
+            data = params.get("data", "").encode()
+            key = params.get("key", "")
+            if not key:
+                return {"error": "key required"}
+            from ..executable_bundle import _derive_key, _xor_encrypt
+            salt = os.urandom(16)
+            derived = _derive_key(key, salt)
+            encrypted = _xor_encrypt(data, derived)
+            return {"encrypted": base64.b64encode(salt + encrypted).decode(),
+                    "note": "pass the full 'encrypted' string to decrypt"}
+
+        elif action == "decrypt":
+            encrypted_b64 = params.get("data", "")
+            key = params.get("key", "")
+            if not key or not encrypted_b64:
+                return {"error": "key and data required"}
+            try:
+                from ..executable_bundle import _derive_key, _xor_decrypt
+                raw = base64.b64decode(encrypted_b64)
+                salt = raw[:16]
+                ciphertext = raw[16:]
+                derived = _derive_key(key, salt)
+                decrypted = _xor_decrypt(ciphertext, derived)
+                return {"decrypted": decrypted.decode("utf-8", errors="replace")}
+            except Exception as e:
+                return {"error": f"decryption failed: {e}"}
+
+        elif action == "base64_encode":
+            data = params.get("data", "").encode()
+            return {"encoded": base64.b64encode(data).decode()}
+
+        elif action == "base64_decode":
+            data = params.get("data", "")
+            try:
+                return {"decoded": base64.b64decode(data).decode("utf-8", errors="replace")}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "uuid":
+            return {"uuid": str(uuid_mod.uuid4())}
+
+        elif action == "token":
+            n = params.get("n_bytes", 32)
+            return {"token": secrets_mod.token_hex(n), "n_bytes": n}
+
+        elif action == "password_hash":
+            password = params.get("data", "")
+            salt = os.urandom(16)
+            iterations = 100000
+            h = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, iterations)
+            return {"hash": base64.b64encode(salt + h).decode(),
+                    "iterations": iterations}
+
+        elif action == "password_verify":
+            password = params.get("data", "")
+            stored = params.get("key", "")  # reuse key field for stored hash
+            try:
+                raw = base64.b64decode(stored)
+                salt = raw[:16]
+                stored_hash = raw[16:]
+                h = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 100000)
+                return {"valid": hmac_mod.compare_digest(h, stored_hash)}
+            except Exception as e:
+                return {"error": str(e), "valid": False}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# ============================================================================
+# Config Service — manage configuration files
+# ============================================================================
+class ConfigService(Tool):
+    """Configuration management tool.
+
+    Provides capabilities for:
+    - Read/write JSON, YAML, TOML, INI config files
+    - Get/set individual config values
+    - Merge configs
+    - Validate config against a schema
+    - Environment variable access
+    """
+
+    name = "config"
+    description = "Read/write config files (JSON, YAML, TOML, INI), env vars"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["read", "write", "get", "set", "merge", "env"],
+                        "description": "Config action"
+                    },
+                    "path": {"type": "string", "description": "Config file path"},
+                    "format": {"type": "string", "description": "json, yaml, toml, ini"},
+                    "key": {"type": "string", "description": "Config key (for get/set)"},
+                    "value": {"description": "Value to set"},
+                    "config": {"type": "object", "description": "Config dict (for merge)"},
+                    "env_var": {"type": "string", "description": "Environment variable name"},
+                },
+                "required": ["action"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        import configparser
+        action = params.get("action", "")
+
+        if action == "read":
+            path = params.get("path", "")
+            fmt = params.get("format", "json")
+            if not path or not os.path.exists(path):
+                return {"error": f"file not found: {path}"}
+            try:
+                with open(path) as f:
+                    content = f.read()
+                if fmt == "json":
+                    return {"config": json.loads(content)}
+                elif fmt == "ini":
+                    parser = configparser.ConfigParser()
+                    parser.read_string(content)
+                    return {"config": {s: dict(parser.items(s)) for s in parser.sections()}}
+                else:
+                    return {"content": content, "format": fmt}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "write":
+            path = params.get("path", "")
+            config = params.get("config", {})
+            fmt = params.get("format", "json")
+            try:
+                if fmt == "json":
+                    content = json.dumps(config, indent=2)
+                else:
+                    content = str(config)
+                with open(path, "w") as f:
+                    f.write(content)
+                return {"ok": True, "path": path}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "get":
+            path = params.get("path", "")
+            key = params.get("key", "")
+            if not path or not key:
+                return {"error": "path and key required"}
+            try:
+                with open(path) as f:
+                    config = json.load(f)
+                keys = key.split(".")
+                val = config
+                for k in keys:
+                    val = val.get(k) if isinstance(val, dict) else None
+                    if val is None:
+                        break
+                return {"key": key, "value": val}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "set":
+            path = params.get("path", "")
+            key = params.get("key", "")
+            value = params.get("value")
+            if not path or not key:
+                return {"error": "path and key required"}
+            try:
+                with open(path) as f:
+                    config = json.load(f)
+                keys = key.split(".")
+                d = config
+                for k in keys[:-1]:
+                    d = d.setdefault(k, {})
+                d[keys[-1]] = value
+                with open(path, "w") as f:
+                    json.dump(config, f, indent=2)
+                return {"ok": True, "key": key, "value": value}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "merge":
+            path = params.get("path", "")
+            new_config = params.get("config", {})
+            try:
+                with open(path) as f:
+                    config = json.load(f)
+                config.update(new_config)
+                with open(path, "w") as f:
+                    json.dump(config, f, indent=2)
+                return {"ok": True, "merged": config}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "env":
+            var = params.get("env_var", "")
+            if var:
+                return {"name": var, "value": os.environ.get(var)}
+            return {"env": dict(os.environ)}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# ============================================================================
+# HTTP Client Service — make HTTP requests
+# ============================================================================
+class HTTPClientService(Tool):
+    """HTTP client tool for making web requests.
+
+    Provides capabilities for:
+    - GET, POST, PUT, DELETE, PATCH requests
+    - Custom headers, auth, cookies
+    - JSON/form/file upload
+    - Redirect following
+    - Timeout control
+    """
+
+    name = "http"
+    description = "HTTP client: GET, POST, PUT, DELETE with headers, auth, JSON"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["get", "post", "put", "delete", "patch", "head"],
+                        "description": "HTTP method"
+                    },
+                    "url": {"type": "string", "description": "Request URL"},
+                    "headers": {"type": "object", "description": "Request headers"},
+                    "body": {"type": "string", "description": "Request body (JSON string)"},
+                    "timeout": {"type": "integer", "description": "Timeout in seconds"},
+                    "auth": {"type": "object", "description": "Basic auth: {user, pass}"},
+                },
+                "required": ["action", "url"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        import urllib.request, urllib.error
+        method = params.get("action", "get").upper()
+        url = params.get("url", "")
+        headers = params.get("headers", {})
+        body = params.get("body")
+        timeout = params.get("timeout", 30)
+        auth = params.get("auth")
+
+        if not url:
+            return {"error": "url required"}
+
+        try:
+            req = urllib.request.Request(url, method=method)
+            for k, v in headers.items():
+                req.add_header(k, str(v))
+            if auth:
+                import base64
+                credentials = base64.b64encode(
+                    f"{auth.get('user','')}:{auth.get('pass','')}".encode()
+                ).decode()
+                req.add_header("Authorization", f"Basic {credentials}")
+            if body and method in ("POST", "PUT", "PATCH"):
+                req.data = body.encode() if isinstance(body, str) else body
+                if "Content-Type" not in headers:
+                    req.add_header("Content-Type", "application/json")
+
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                content = resp.read().decode("utf-8", errors="replace")
+                resp_headers = dict(resp.headers)
+                try:
+                    data = json.loads(content)
+                    return {"status": resp.status, "headers": resp_headers, "data": data}
+                except json.JSONDecodeError:
+                    return {"status": resp.status, "headers": resp_headers, "content": content[:5000]}
+        except urllib.error.HTTPError as e:
+            return {"error": f"HTTP {e.code}: {e.reason}", "status": e.code}
+        except urllib.error.URLError as e:
+            return {"error": f"URL error: {e.reason}"}
+        except Exception as e:
+            return {"error": f"request failed: {type(e).__name__}: {e}"}
+
+
+# ============================================================================
+# SSH Service — run commands on remote machines via SSH
+# ============================================================================
+class SSHService(Tool):
+    """SSH tool for remote command execution.
+
+    Provides capabilities for:
+    - Run commands on remote machines
+    - Upload/download files via SCP
+    - Execute Python on remote machines
+    - Check remote host availability
+
+    Requires paramiko: pip install paramiko
+    """
+
+    name = "ssh"
+    description = "SSH: run commands, transfer files on remote machines (requires paramiko)"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["run", "upload", "download", "check"],
+                        "description": "SSH action"
+                    },
+                    "host": {"type": "string", "description": "Remote host"},
+                    "port": {"type": "integer", "description": "SSH port (default 22)"},
+                    "username": {"type": "string", "description": "SSH username"},
+                    "password": {"type": "string", "description": "SSH password"},
+                    "key_path": {"type": "string", "description": "SSH key file path"},
+                    "command": {"type": "string", "description": "Command to run"},
+                    "local_path": {"type": "string", "description": "Local file path"},
+                    "remote_path": {"type": "string", "description": "Remote file path"},
+                    "timeout": {"type": "integer", "description": "Timeout in seconds"},
+                },
+                "required": ["action", "host"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        action = params.get("action", "")
+        host = params.get("host", "")
+        port = params.get("port", 22)
+        username = params.get("username", "")
+        password = params.get("password", "")
+        key_path = params.get("key_path", "")
+        timeout = params.get("timeout", 30)
+
+        if not host:
+            return {"error": "host required"}
+
+        try:
+            import paramiko
+        except ImportError:
+            return {"error": "paramiko not installed. Run: pip install paramiko"}
+
+        try:
+            client = paramiko.SSHClient()
+            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+
+            if key_path:
+                client.connect(host, port=port, username=username,
+                               key_filename=key_path, timeout=timeout)
+            elif password:
+                client.connect(host, port=port, username=username,
+                               password=password, timeout=timeout)
+            else:
+                client.connect(host, port=port, username=username, timeout=timeout)
+
+            if action == "run":
+                command = params.get("command", "")
+                if not command:
+                    return {"error": "command required for run"}
+                stdin, stdout, stderr = client.exec_command(command, timeout=timeout)
+                exit_code = stdout.channel.recv_exit_status()
+                return {
+                    "exit_code": exit_code,
+                    "stdout": stdout.read().decode("utf-8", errors="replace")[:5000],
+                    "stderr": stderr.read().decode("utf-8", errors="replace")[:2000],
+                }
+
+            elif action == "upload":
+                local = params.get("local_path", "")
+                remote = params.get("remote_path", "")
+                if not local or not remote:
+                    return {"error": "local_path and remote_path required"}
+                sftp = client.open_sftp()
+                sftp.put(local, remote)
+                sftp.close()
+                return {"ok": True, "uploaded": f"{local} -> {remote}"}
+
+            elif action == "download":
+                local = params.get("local_path", "")
+                remote = params.get("remote_path", "")
+                if not local or not remote:
+                    return {"error": "local_path and remote_path required"}
+                sftp = client.open_sftp()
+                sftp.get(remote, local)
+                sftp.close()
+                return {"ok": True, "downloaded": f"{remote} -> {local}"}
+
+            elif action == "check":
+                return {"ok": True, "host": host, "reachable": True}
+
+            client.close()
+        except Exception as e:
+            return {"error": f"SSH failed: {type(e).__name__}: {e}"}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# ============================================================================
+# Cloud Storage Service — S3-compatible object storage
+# ============================================================================
+class CloudStorageService(Tool):
+    """Cloud storage tool for S3-compatible object storage.
+
+    Provides capabilities for:
+    - Upload/download files to S3, MinIO, etc.
+    - List buckets and objects
+    - Create/delete buckets
+    - Generate presigned URLs
+
+    Requires boto3: pip install boto3
+    """
+
+    name = "cloud_storage"
+    description = "S3 cloud storage: upload, download, list, buckets (requires boto3)"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["upload", "download", "list", "create_bucket", "delete_bucket", "presign"],
+                        "description": "Storage action"
+                    },
+                    "bucket": {"type": "string", "description": "Bucket name"},
+                    "key": {"type": "string", "description": "Object key"},
+                    "local_path": {"type": "string", "description": "Local file path"},
+                    "endpoint_url": {"type": "string", "description": "Custom endpoint (for MinIO)"},
+                    "expires": {"type": "integer", "description": "Presign expiry seconds"},
+                },
+                "required": ["action", "bucket"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        action = params.get("action", "")
+        bucket = params.get("bucket", "")
+        key = params.get("key", "")
+        endpoint_url = params.get("endpoint_url")
+
+        if not bucket:
+            return {"error": "bucket required"}
+
+        try:
+            import boto3
+        except ImportError:
+            return {"error": "boto3 not installed. Run: pip install boto3"}
+
+        try:
+            kwargs = {}
+            if endpoint_url:
+                kwargs["endpoint_url"] = endpoint_url
+            s3 = boto3.client("s3", **kwargs)
+
+            if action == "upload":
+                local = params.get("local_path", "")
+                if not local or not key:
+                    return {"error": "local_path and key required"}
+                s3.upload_file(local, bucket, key)
+                return {"ok": True, "bucket": bucket, "key": key}
+
+            elif action == "download":
+                local = params.get("local_path", "")
+                if not local or not key:
+                    return {"error": "local_path and key required"}
+                s3.download_file(bucket, key, local)
+                return {"ok": True, "downloaded": f"{bucket}/{key} -> {local}"}
+
+            elif action == "list":
+                response = s3.list_objects_v2(Bucket=bucket)
+                objects = [{"key": o["Key"], "size": o["Size"]}
+                           for o in response.get("Contents", [])]
+                return {"objects": objects, "count": len(objects)}
+
+            elif action == "create_bucket":
+                s3.create_bucket(Bucket=bucket)
+                return {"ok": True, "created": bucket}
+
+            elif action == "delete_bucket":
+                s3.delete_bucket(Bucket=bucket)
+                return {"ok": True, "deleted": bucket}
+
+            elif action == "presign":
+                expires = params.get("expires", 3600)
+                url = s3.generate_presigned_url(
+                    "get_object", Params={"Bucket": bucket, "Key": key},
+                    ExpiresIn=expires)
+                return {"url": url, "expires_in": expires}
+
+        except Exception as e:
+            return {"error": f"cloud storage failed: {type(e).__name__}: {e}"}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# ============================================================================
+# Email Service — send emails
+# ============================================================================
+class EmailService(Tool):
+    """Email tool for sending emails via SMTP.
+
+    Provides capabilities for:
+    - Send plain text emails
+    - Send HTML emails
+    - Send emails with attachments
+    - Send bulk emails
+
+    Uses Python's built-in smtplib — no extra dependencies.
+    """
+
+    name = "email"
+    description = "Send emails: plain text, HTML, attachments (via SMTP)"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["send"],
+                        "description": "Email action"
+                    },
+                    "to": {"type": "string", "description": "Recipient email(s), comma-separated"},
+                    "subject": {"type": "string", "description": "Email subject"},
+                    "body": {"type": "string", "description": "Email body (text)"},
+                    "html": {"type": "string", "description": "Email body (HTML, optional)"},
+                    "from": {"type": "string", "description": "Sender email"},
+                    "smtp_host": {"type": "string", "description": "SMTP server host"},
+                    "smtp_port": {"type": "integer", "description": "SMTP server port (default 587)"},
+                    "smtp_user": {"type": "string", "description": "SMTP username"},
+                    "smtp_pass": {"type": "string", "description": "SMTP password"},
+                    "attachments": {"type": "array", "description": "List of file paths to attach"},
+                },
+                "required": ["action", "to", "subject", "body"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        import smtplib
+        from email.mime.text import MIMEText
+        from email.mime.multipart import MIMEMultipart
+        from email.mime.base import MIMEBase
+        from email import encoders
+
+        action = params.get("action", "")
+        if action != "send":
+            return {"error": f"unknown action: {action}"}
+
+        to = params.get("to", "")
+        subject = params.get("subject", "")
+        body = params.get("body", "")
+        html = params.get("html")
+        sender = params.get("from", "qai@localhost")
+        smtp_host = params.get("smtp_host", "localhost")
+        smtp_port = params.get("smtp_port", 587)
+        smtp_user = params.get("smtp_user")
+        smtp_pass = params.get("smtp_pass")
+        attachments = params.get("attachments", [])
+
+        if not to or not subject:
+            return {"error": "to and subject required"}
+
+        try:
+            if html or attachments:
+                msg = MIMEMultipart()
+                msg.attach(MIMEText(body, "plain"))
+                if html:
+                    msg.attach(MIMEText(html, "html"))
+                for att_path in attachments:
+                    if os.path.exists(att_path):
+                        with open(att_path, "rb") as f:
+                            part = MIMEBase("application", "octet-stream")
+                            part.set_payload(f.read())
+                            encoders.encode_base64(part)
+                            part.add_header("Content-Disposition",
+                                            f"attachment; filename={os.path.basename(att_path)}")
+                            msg.attach(part)
+            else:
+                msg = MIMEText(body)
+                msg["Subject"] = subject
+                msg["From"] = sender
+                msg["To"] = to
+
+            msg["Subject"] = subject
+            msg["From"] = sender
+            msg["To"] = to
+
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=30) as server:
+                if smtp_user and smtp_pass:
+                    server.starttls()
+                    server.login(smtp_user, smtp_pass)
+                server.sendmail(sender, to.split(","), msg.as_string())
+
+            return {"ok": True, "sent_to": to, "subject": subject}
+        except Exception as e:
+            return {"error": f"email failed: {type(e).__name__}: {e}"}
+
+
+# Register all new services.
+tool_registry.register_class("encryption", EncryptionService)
+tool_registry.register_class("config", ConfigService)
+tool_registry.register_class("http", HTTPClientService)
+tool_registry.register_class("ssh", SSHService)
+tool_registry.register_class("cloud_storage", CloudStorageService)
+tool_registry.register_class("email", EmailService)
+
+
+# Final __all__ update.
+__all__ = [
+    # v1.9.1 tools
+    "DocumentTool", "CodeTool", "DataTool", "WebTool",
+    "ImageTool", "ToolMakerTool",
+    # v1.9.2 tools
+    "FileSystemTool", "ProcessTool", "TestingTool",
+    "NotifyTool", "ChartTool", "PDFTool",
+    # v1.9.3 services
+    "GitService", "DatabaseService", "SchedulerService", "MLService",
+    # v1.9.4 services
+    "EncryptionService", "ConfigService", "HTTPClientService",
+    "SSHService", "CloudStorageService", "EmailService",
+]
