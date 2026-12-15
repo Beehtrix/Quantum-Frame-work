@@ -513,45 +513,51 @@ void batch_argmax_c(const double* arr, int* out, int n_rows, int n_cols) {
 # ============================================================================
 # 5. Pairwise euclidean distance matrix — used in t-SNE, clustering, etc.
 # ============================================================================
-def pairwise_euclidean(X: np.ndarray) -> np.ndarray:
-    """Compute the full pairwise euclidean distance matrix.
+def pairwise_euclidean(X: np.ndarray, metric: str = "euclidean"
+                       ) -> np.ndarray:
+    """Compute the full pairwise distance matrix.
 
-    Returns a (n, n) matrix where entry [i, j] is the euclidean distance
-    between X[i] and X[j]. C-accelerated for the inner loop; falls back
-    to numpy broadcasting for large n (where memory is the bottleneck).
+    Returns a (n, n) matrix where entry [i, j] is the distance between
+    X[i] and X[j]. C-accelerated for the inner loop; falls back to numpy
+    broadcasting for large n (where memory is the bottleneck).
 
     Args:
         X: (n, d) float64.
+        metric: distance metric — "euclidean" (default) or "manhattan".
+            Use "manhattan" for L1 distance (sum of absolute differences).
 
     Returns:
         (n, n) float64 symmetric distance matrix.
     """
     X = np.ascontiguousarray(X, dtype=np.float64)
     n, d = X.shape
+    use_manhattan = (metric == "manhattan")
+
     if n > 5000:
         # For large n, the C path allocates an n*n matrix which can OOM.
-        # Use the numpy path (which still allocates n*n but is more
-        # memory-efficient due to BLAS).
+        if use_manhattan:
+            return np.abs(X[:, None, :] - X[None, :, :]).sum(axis=2)
         x_sq = (X * X).sum(axis=1)
         d_sq = x_sq[:, None] + x_sq[None, :] - 2 * X @ X.T
         return np.sqrt(np.maximum(d_sq, 0))
 
     c_source = r"""
 #include <math.h>
-void pairwise_euclidean_c(const double* X, double* out, int n, int d) {
+void pairwise_euclidean_c(const double* X, double* out, int n, int d, int manhattan) {
     for (int i = 0; i < n; i++) {
         out[i * n + i] = 0.0;
         for (int j = i + 1; j < n; j++) {
             double s = 0.0;
             const double* a = X + i * d;
             const double* b = X + j * d;
-            for (int k = 0; k < d; k++) {
-                double diff = a[k] - b[k];
-                s += diff * diff;
+            if (manhattan) {
+                for (int k = 0; k < d; k++) s += fabs(a[k] - b[k]);
+            } else {
+                for (int k = 0; k < d; k++) { double diff = a[k] - b[k]; s += diff * diff; }
+                s = sqrt(s);
             }
-            double dist = sqrt(s);
-            out[i * n + j] = dist;
-            out[j * n + i] = dist;
+            out[i * n + j] = s;
+            out[j * n + i] = s;
         }
     }
 }
@@ -562,7 +568,7 @@ void pairwise_euclidean_c(const double* X, double* out, int n, int d) {
         argtypes=[
             ctypes.POINTER(ctypes.c_double),
             ctypes.POINTER(ctypes.c_double),
-            ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ],
         extra_includes=["math.h"],
     )
@@ -572,13 +578,15 @@ void pairwise_euclidean_c(const double* X, double* out, int n, int d) {
             fn(
                 X.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                 out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                n, d,
+                n, d, int(use_manhattan),
             )
             return out
         except Exception:
             pass
 
     # Numpy fallback.
+    if use_manhattan:
+        return np.abs(X[:, None, :] - X[None, :, :]).sum(axis=2)
     x_sq = (X * X).sum(axis=1)
     d_sq = x_sq[:, None] + x_sq[None, :] - 2 * X @ X.T
     return np.sqrt(np.maximum(d_sq, 0))
@@ -3108,72 +3116,9 @@ double ece_compute_c(const double* probs, const int* labels,
 
 
 
-# ============================================================================
-# 30. Batched distance matrix for DBSCAN — O(n^2) distance computation
-# ============================================================================
-def distance_matrix_batch(X: np.ndarray, metric: str = "euclidean"
-                           ) -> np.ndarray:
-    """Compute the full pairwise distance matrix. C-accelerated.
-
-    Used by DBSCAN, hierarchical clustering, t-SNE, etc.
-    For n < 5000, the C version is ~2x faster than numpy broadcasting
-    (which allocates an n*n*d temporary array).
-
-    Args:
-        X: (n, d) float64.
-        metric: 'euclidean' or 'manhattan' (default euclidean).
-
-    Returns:
-        (n, n) float64 symmetric distance matrix.
-    """
-    X = np.ascontiguousarray(X, dtype=np.float64)
-    n, d = X.shape
-    if n > 5000:
-        # For large n, numpy is more memory-efficient.
-        x_sq = (X * X).sum(axis=1)
-        d_sq = x_sq[:, None] + x_sq[None, :] - 2 * X @ X.T
-        return np.sqrt(np.maximum(d_sq, 0))
-
-    use_manhattan = (metric == "manhattan")
-    c_source = r"""
-#include <math.h>
-void distance_matrix_batch_c(const double* X, double* out, int n, int d, int manhattan) {
-    for (int i = 0; i < n; i++) {
-        out[i * n + i] = 0.0;
-        for (int j = i + 1; j < n; j++) {
-            double s = 0.0;
-            const double* a = X + i * d;
-            const double* b = X + j * d;
-            if (manhattan) {
-                for (int k = 0; k < d; k++) s += fabs(a[k] - b[k]);
-            } else {
-                for (int k = 0; k < d; k++) { double diff = a[k] - b[k]; s += diff * diff; }
-                s = sqrt(s);
-            }
-            out[i * n + j] = s;
-            out[j * n + i] = s;
-        }
-    }
-}
-"""
-    fn = _cache.get_or_compile(c_source, "distance_matrix_batch_c", restype=None,
-        argtypes=[ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-                  ctypes.c_int, ctypes.c_int, ctypes.c_int], extra_includes=["math.h"])
-    out = np.empty((n, n), dtype=np.float64)
-    if fn is not None:
-        try:
-            fn(X.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-               out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-               n, d, int(use_manhattan))
-            return out
-        except Exception:
-            pass
-    # Numpy fallback.
-    if use_manhattan:
-        return np.abs(X[:, None, :] - X[None, :, :]).sum(axis=2)
-    x_sq = (X * X).sum(axis=1)
-    d_sq = x_sq[:, None] + x_sq[None, :] - 2 * X @ X.T
-    return np.sqrt(np.maximum(d_sq, 0))
+# distance_matrix_batch merged into pairwise_euclidean (metric= param)
+# Kept as deprecated alias for backwards compat.
+distance_matrix_batch = lambda X, metric="euclidean": pairwise_euclidean(X, metric=metric)
 
 
 # ============================================================================
