@@ -52,7 +52,7 @@ from . import Tool, tool_registry
 # Document Tool — create, read, and manipulate documents
 # ============================================================================
 class DocumentTool(Tool):
-    """Document manipulation tool.
+    """Document manipulation tool — Word-like text editing for AI models.
 
     Provides capabilities for:
     - Reading text from files (txt, csv, json, xml, html, markdown)
@@ -63,14 +63,19 @@ class DocumentTool(Tool):
     - Splitting and merging documents
     - Searching within documents
     - Computing document statistics (word count, reading time, etc.)
+    - EDITING: insert, delete, replace text at specific positions
+    - FINDING: search, find next, find all with context
+    - FORMATTING: bold, italic, underline, color, highlight (markdown/html)
+    - SKIMMING: extract key sentences, summary, table of contents
+    - ANNOTATING: add comments, margin notes
+    - NAVIGATION: jump to line, jump to section, list sections
 
-    The model can use this tool to create reports, analyze documents,
-    convert formats, and extract information — all without any external
-    software installed.
+    The model can use this tool like a full text editor — edit, find,
+    format, skim, annotate, navigate. Like Microsoft Word but for AI.
     """
 
     name = "document"
-    description = "Read, write, convert, and analyze text documents (txt, csv, json, html, markdown)"
+    description = "Full text editor: read, write, edit, find, format, skim, annotate, navigate"
 
     def get_schema(self) -> dict:
         return {
@@ -82,7 +87,10 @@ class DocumentTool(Tool):
                     "action": {
                         "type": "string",
                         "enum": ["read", "write", "convert", "stats",
-                                 "search", "split", "merge", "template"],
+                                 "search", "split", "merge", "template",
+                                 "edit", "find", "replace", "format",
+                                 "skim", "annotate", "goto_line",
+                                 "insert_at", "delete_lines", "list_sections"],
                         "description": "What to do with the document"
                     },
                     "path": {"type": "string", "description": "File path (for read/write)"},
@@ -233,6 +241,195 @@ class DocumentTool(Tool):
             except KeyError as e:
                 return {"error": f"missing variable: {e}"}
 
+        elif action == "edit":
+            # Edit text at a specific line: replace, insert, or append.
+            content = params.get("content", "")
+            line_num = params.get("line", 1)  # 1-indexed
+            new_text = params.get("new_text", "")
+            mode = params.get("mode", "replace")  # replace, insert_before, insert_after, append
+            lines = content.splitlines()
+            if mode == "append":
+                lines.append(new_text)
+            elif mode == "insert_before" and 1 <= line_num <= len(lines):
+                lines.insert(line_num - 1, new_text)
+            elif mode == "insert_after" and 1 <= line_num <= len(lines):
+                lines.insert(line_num, new_text)
+            elif mode == "replace" and 1 <= line_num <= len(lines):
+                lines[line_num - 1] = new_text
+            else:
+                return {"error": f"invalid mode={mode} or line={line_num} for {len(lines)} lines"}
+            return {"content": "\n".join(lines), "n_lines": len(lines)}
+
+        elif action == "find":
+            # Find all occurrences of a query with line numbers and context.
+            content = params.get("content", "")
+            query = params.get("query", "")
+            case_sensitive = params.get("case_sensitive", False)
+            if not query:
+                return {"error": "query required"}
+            lines = content.splitlines()
+            matches = []
+            flags = 0 if case_sensitive else re.IGNORECASE
+            for i, line in enumerate(lines):
+                if re.search(re.escape(query), line, flags):
+                    context_start = max(0, i - 1)
+                    context_end = min(len(lines), i + 2)
+                    matches.append({
+                        "line": i + 1,
+                        "text": line,
+                        "context": lines[context_start:context_end],
+                    })
+            return {"matches": matches, "count": len(matches)}
+
+        elif action == "replace":
+            # Find and replace text (all occurrences or first only).
+            content = params.get("content", "")
+            find_str = params.get("find", "")
+            replace_str = params.get("replace_with", "")
+            all_occurrences = params.get("all", True)
+            case_sensitive = params.get("case_sensitive", False)
+            if not find_str:
+                return {"error": "find required"}
+            flags = 0 if case_sensitive else re.IGNORECASE
+            count = len(re.findall(re.escape(find_str), content, flags))
+            if all_occurrences:
+                result = re.sub(re.escape(find_str), replace_str, content, flags=flags)
+            else:
+                result = re.sub(re.escape(find_str), replace_str, content, count=1, flags=flags)
+            return {"content": result, "replacements": count}
+
+        elif action == "format":
+            # Apply formatting: bold, italic, underline, color, highlight.
+            content = params.get("content", "")
+            text_to_format = params.get("text", "")
+            fmt_type = params.get("format_type", "bold")  # bold, italic, underline, color, highlight, strikethrough
+            color = params.get("color", "")  # for color/highlight: hex like #FF0000
+            output_format = params.get("output_format", "markdown")  # markdown or html
+
+            if not text_to_format:
+                return {"error": "text required (the text to format)"}
+
+            if output_format == "html":
+                format_map = {
+                    "bold": f"<strong>{text_to_format}</strong>",
+                    "italic": f"<em>{text_to_format}</em>",
+                    "underline": f"<u>{text_to_format}</u>",
+                    "strikethrough": f"<s>{text_to_format}</s>",
+                    "color": f'<span style="color:{color}">{text_to_format}</span>' if color else text_to_format,
+                    "highlight": f'<mark style="background-color:{color}">{text_to_format}</mark>' if color else f"<mark>{text_to_format}</mark>",
+                }
+            else:  # markdown
+                format_map = {
+                    "bold": f"**{text_to_format}**",
+                    "italic": f"*{text_to_format}*",
+                    "underline": f"<u>{text_to_format}</u>",  # no markdown equivalent
+                    "strikethrough": f"~~{text_to_format}~~",
+                    "color": f'<span style="color:{color}">{text_to_format}</span>' if color else text_to_format,
+                    "highlight": f"=={text_to_format}==",  # markdown extension
+                }
+            formatted = format_map.get(fmt_type, text_to_format)
+            result = content.replace(text_to_format, formatted, 1) if text_to_format in content else content + "\n" + formatted
+            return {"content": result, "formatted_text": formatted}
+
+        elif action == "skim":
+            # Extract key sentences for skimming.
+            content = params.get("content", "")
+            sentences = re.split(r"(?<=[.!?])\s+", content)
+            # Score sentences by length and presence of key words.
+            key_words = {"important", "key", "main", "summary", "conclusion",
+                         "result", "finding", "significant", "notable", "critical"}
+            scored = []
+            for i, sent in enumerate(sentences):
+                score = 0
+                words = set(sent.lower().split())
+                score += len(words & key_words) * 3
+                score += min(len(sent.split()), 20)  # prefer medium-length sentences
+                if i == 0:
+                    score += 5  # first sentence is often important
+                scored.append((score, i, sent))
+            scored.sort(reverse=True)
+            top_n = min(params.get("n", 5), len(scored))
+            top = sorted(scored[:top_n], key=lambda x: x[1])  # sort back by position
+            return {"key_sentences": [s[2] for s in top],
+                    "n_sentences": len(sentences), "n_selected": top_n}
+
+        elif action == "annotate":
+            # Add a comment/annotation at a specific line.
+            content = params.get("content", "")
+            line_num = params.get("line", 1)
+            comment = params.get("comment", "")
+            comment_type = params.get("comment_type", "inline")  # inline, margin, footnote
+            lines = content.splitlines()
+            if line_num < 1 or line_num > len(lines):
+                return {"error": f"line {line_num} out of range (1-{len(lines)})"}
+            if comment_type == "inline":
+                lines[line_num - 1] += f"  <!-- {comment} -->"
+            elif comment_type == "margin":
+                lines.insert(line_num, f"  >>> NOTE: {comment}")
+            elif comment_type == "footnote":
+                lines.append(f"\n---\nFootnote (line {line_num}): {comment}")
+            return {"content": "\n".join(lines)}
+
+        elif action == "goto_line":
+            # Return a specific line and surrounding context.
+            content = params.get("content", "")
+            line_num = params.get("line", 1)
+            context = params.get("context_lines", 3)
+            lines = content.splitlines()
+            if line_num < 1 or line_num > len(lines):
+                return {"error": f"line {line_num} out of range (1-{len(lines)})"}
+            start = max(0, line_num - 1 - context)
+            end = min(len(lines), line_num + context)
+            return {
+                "line": line_num,
+                "text": lines[line_num - 1],
+                "context": lines[start:end],
+                "context_start": start + 1,
+                "total_lines": len(lines),
+            }
+
+        elif action == "insert_at":
+            # Insert text at a specific character position.
+            content = params.get("content", "")
+            position = params.get("position", 0)  # character offset
+            new_text = params.get("new_text", "")
+            if position < 0 or position > len(content):
+                return {"error": f"position {position} out of range (0-{len(content)})"}
+            result = content[:position] + new_text + content[position:]
+            return {"content": result, "inserted_at": position}
+
+        elif action == "delete_lines":
+            # Delete a range of lines.
+            content = params.get("content", "")
+            start_line = params.get("start_line", 1)
+            end_line = params.get("end_line", start_line)
+            lines = content.splitlines()
+            if start_line < 1 or end_line > len(lines):
+                return {"error": f"line range {start_line}-{end_line} out of range (1-{len(lines)})"}
+            deleted = lines[start_line - 1:end_line]
+            del lines[start_line - 1:end_line]
+            return {"content": "\n".join(lines), "deleted": deleted,
+                    "n_deleted": len(deleted)}
+
+        elif action == "list_sections":
+            # List all sections/headings in the document.
+            content = params.get("content", "")
+            lines = content.splitlines()
+            sections = []
+            for i, line in enumerate(lines):
+                # Markdown headings.
+                if line.startswith("#"):
+                    level = len(line) - len(line.lstrip("#"))
+                    title = line.lstrip("#").strip()
+                    sections.append({"line": i + 1, "level": level, "title": title})
+                # HTML headings.
+                elif re.match(r"<h[1-6]>", line, re.IGNORECASE):
+                    m = re.match(r"<h([1-6])>(.+?)</h\1>", line, re.IGNORECASE)
+                    if m:
+                        sections.append({"line": i + 1, "level": int(m.group(1)),
+                                         "title": m.group(2)})
+            return {"sections": sections, "count": len(sections)}
+
         return {"error": f"unknown action: {action}"}
 
 
@@ -240,7 +437,7 @@ class DocumentTool(Tool):
 # Code Tool — write, analyze, and refactor code
 # ============================================================================
 class CodeTool(Tool):
-    """Code manipulation tool.
+    """Code manipulation tool — VS Code-like code editing for AI models.
 
     Provides capabilities for:
     - Syntax checking (Python, JavaScript, etc.)
@@ -251,10 +448,15 @@ class CodeTool(Tool):
     - Code execution (safe sandbox)
     - Code documentation (generate docstrings)
     - Code complexity analysis
+    - NAVIGATION: jump to line, list functions/classes/imports, goto symbol
+    - EDITING: edit line, insert line, delete lines, replace in code
+    - EXTRACTION: extract functions, classes, strings, imports, comments
+    - SEARCH: find in code (with line numbers + context)
+    - SKIM: extract function signatures, class outlines, import list
     """
 
     name = "code"
-    description = "Write, analyze, format, refactor, and execute code (Python, JS, etc.)"
+    description = "Full code editor: analyze, format, refactor, navigate, edit, extract, skim"
 
     def get_schema(self) -> dict:
         return {
@@ -266,7 +468,10 @@ class CodeTool(Tool):
                     "action": {
                         "type": "string",
                         "enum": ["syntax_check", "format", "analyze", "complexity",
-                                 "document", "execute", "extract_function"],
+                                 "document", "execute", "extract_function",
+                                 "goto_line", "edit_line", "insert_line",
+                                 "delete_lines", "list_symbols", "extract",
+                                 "find", "skim", "rename_symbol"],
                         "description": "What to do with the code"
                     },
                     "code": {"type": "string", "description": "The code to process"},
@@ -335,6 +540,209 @@ class CodeTool(Tool):
             indented = textwrap.indent(code, "    ")
             func_code = f"def {func_name}():\n{indented}\n"
             return {"code": func_code}
+
+        elif action == "goto_line":
+            # Jump to a specific line with context.
+            line_num = params.get("line", 1)
+            context = params.get("context_lines", 3)
+            lines = code.splitlines()
+            if line_num < 1 or line_num > len(lines):
+                return {"error": f"line {line_num} out of range (1-{len(lines)})"}
+            start = max(0, line_num - 1 - context)
+            end = min(len(lines), line_num + context)
+            return {"line": line_num, "text": lines[line_num - 1],
+                    "context": lines[start:end], "total_lines": len(lines)}
+
+        elif action == "edit_line":
+            # Replace a specific line with new content.
+            line_num = params.get("line", 1)
+            new_line = params.get("new_text", "")
+            lines = code.splitlines()
+            if line_num < 1 or line_num > len(lines):
+                return {"error": f"line {line_num} out of range"}
+            old_line = lines[line_num - 1]
+            lines[line_num - 1] = new_line
+            return {"code": "\n".join(lines), "old": old_line, "new": new_line}
+
+        elif action == "insert_line":
+            # Insert a new line at a specific position.
+            line_num = params.get("line", 1)
+            new_line = params.get("new_text", "")
+            lines = code.splitlines()
+            if line_num < 1 or line_num > len(lines) + 1:
+                return {"error": f"line {line_num} out of range"}
+            lines.insert(line_num - 1, new_line)
+            return {"code": "\n".join(lines), "inserted_at": line_num}
+
+        elif action == "delete_lines":
+            # Delete a range of lines.
+            start_line = params.get("start_line", 1)
+            end_line = params.get("end_line", start_line)
+            lines = code.splitlines()
+            if start_line < 1 or end_line > len(lines):
+                return {"error": f"range {start_line}-{end_line} out of range"}
+            deleted = lines[start_line - 1:end_line]
+            del lines[start_line - 1:end_line]
+            return {"code": "\n".join(lines), "deleted": deleted}
+
+        elif action == "list_symbols":
+            # List all functions, classes, imports in the code.
+            if language != "python":
+                return {"error": "list_symbols supports Python only"}
+            try:
+                tree = ast.parse(code)
+            except SyntaxError as e:
+                return {"error": f"syntax error: {e}"}
+            symbols = {"functions": [], "classes": [], "imports": [],
+                       "variables": []}
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef):
+                    args = [a.arg for a in node.args.args]
+                    symbols["functions"].append({
+                        "name": node.name, "line": node.lineno,
+                        "args": args,
+                        "signature": f"def {node.name}({', '.join(args)}):",
+                    })
+                elif isinstance(node, ast.ClassDef):
+                    methods = [n.name for n in node.body if isinstance(n, ast.FunctionDef)]
+                    symbols["classes"].append({
+                        "name": node.name, "line": node.lineno,
+                        "methods": methods,
+                    })
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        symbols["imports"].append({"name": alias.name, "line": node.lineno})
+                elif isinstance(node, ast.ImportFrom):
+                    symbols["imports"].append({
+                        "name": node.module or "", "line": node.lineno})
+                elif isinstance(node, ast.Assign):
+                    for target in node.targets:
+                        if isinstance(target, ast.Name):
+                            symbols["variables"].append({
+                                "name": target.id, "line": node.lineno})
+            return symbols
+
+        elif action == "extract":
+            # Extract specific elements from code.
+            extract_type = params.get("extract_type", "functions")  # functions, classes, strings, imports, comments, signatures
+            if language != "python":
+                return {"error": "extract supports Python only"}
+            try:
+                tree = ast.parse(code)
+            except SyntaxError:
+                return {"error": "syntax error"}
+            lines = code.splitlines()
+            if extract_type == "functions":
+                result = []
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.FunctionDef):
+                        end_line = node.end_lineno if hasattr(node, "end_lineno") else node.lineno + 10
+                        func_code = "\n".join(lines[node.lineno - 1:end_line])
+                        result.append({"name": node.name, "line": node.lineno,
+                                       "code": func_code})
+                return {"functions": result, "count": len(result)}
+            elif extract_type == "classes":
+                result = []
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.ClassDef):
+                        end_line = node.end_lineno if hasattr(node, "end_lineno") else node.lineno + 20
+                        cls_code = "\n".join(lines[node.lineno - 1:end_line])
+                        result.append({"name": node.name, "line": node.lineno,
+                                       "code": cls_code})
+                return {"classes": result, "count": len(result)}
+            elif extract_type == "strings":
+                strings = []
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                        strings.append({"value": node.value, "line": node.lineno})
+                return {"strings": strings, "count": len(strings)}
+            elif extract_type == "imports":
+                imports = []
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            imports.append({"name": alias.name, "line": node.lineno})
+                    elif isinstance(node, ast.ImportFrom):
+                        for alias in node.names:
+                            imports.append({"name": f"{node.module}.{alias.name}",
+                                            "line": node.lineno})
+                return {"imports": imports, "count": len(imports)}
+            elif extract_type == "comments":
+                comments = []
+                for i, line in enumerate(lines):
+                    stripped = line.strip()
+                    if stripped.startswith("#"):
+                        comments.append({"line": i + 1, "comment": stripped})
+                return {"comments": comments, "count": len(comments)}
+            elif extract_type == "signatures":
+                sigs = []
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.FunctionDef):
+                        args = [a.arg for a in node.args.args]
+                        sigs.append(f"def {node.name}({', '.join(args)})")
+                    elif isinstance(node, ast.ClassDef):
+                        sigs.append(f"class {node.name}:")
+                return {"signatures": sigs, "count": len(sigs)}
+            return {"error": f"unknown extract_type: {extract_type}"}
+
+        elif action == "find":
+            # Find text in code with line numbers and context.
+            query = params.get("query", "")
+            case_sensitive = params.get("case_sensitive", False)
+            if not query:
+                return {"error": "query required"}
+            lines = code.splitlines()
+            matches = []
+            flags = 0 if case_sensitive else re.IGNORECASE
+            for i, line in enumerate(lines):
+                if re.search(re.escape(query), line, flags):
+                    matches.append({"line": i + 1, "text": line})
+            return {"matches": matches, "count": len(matches)}
+
+        elif action == "skim":
+            # Skim code: extract the outline (signatures + structure).
+            if language != "python":
+                return {"error": "skim supports Python only"}
+            try:
+                tree = ast.parse(code)
+            except SyntaxError:
+                return {"error": "syntax error"}
+            outline = []
+            for node in ast.iter_child_nodes(tree):
+                if isinstance(node, ast.FunctionDef):
+                    args = [a.arg for a in node.args.args]
+                    outline.append(f"  def {node.name}({', '.join(args)})  # line {node.lineno}")
+                elif isinstance(node, ast.ClassDef):
+                    outline.append(f"class {node.name}:  # line {node.lineno}")
+                    for item in node.body:
+                        if isinstance(item, ast.FunctionDef):
+                            args = [a.arg for a in item.args.args]
+                            outline.append(f"    def {item.name}({', '.join(args)})  # line {item.lineno}")
+                elif isinstance(node, ast.Import):
+                    outline.append(f"import {', '.join(a.name for a in node.names)}  # line {node.lineno}")
+                elif isinstance(node, ast.ImportFrom):
+                    outline.append(f"from {node.module} import ...  # line {node.lineno}")
+            return {"outline": "\n".join(outline), "n_lines": len(code.splitlines())}
+
+        elif action == "rename_symbol":
+            # Rename a function/variable/class throughout the code.
+            old_name = params.get("old_name", "")
+            new_name = params.get("new_name", "")
+            if not old_name or not new_name:
+                return {"error": "old_name and new_name required"}
+            if language != "python":
+                return {"error": "rename supports Python only"}
+            try:
+                tree = ast.parse(code)
+            except SyntaxError:
+                return {"error": "syntax error"}
+            # Use AST to find all references and rename.
+            result = code
+            # Simple word-boundary replace (won't rename substrings).
+            result = re.sub(r'\b' + re.escape(old_name) + r'\b', new_name, result)
+            n_replacements = len(re.findall(r'\b' + re.escape(old_name) + r'\b', code))
+            return {"code": result, "renamed": old_name, "to": new_name,
+                    "n_replacements": n_replacements}
 
         return {"error": f"unknown action: {action}"}
 
