@@ -968,7 +968,7 @@ class Model:
         except Exception:
             return f"<Model: {self.technique_name}>"
 
-    def save(self, path: str, format: str = "qmodel"):
+    def save(self, path: str, format: str = "qmodel", **kwargs):
         """Save model to file.
 
         Args:
@@ -977,21 +977,30 @@ class Model:
                 - ".qmodel" (default): qai native format (pickle-based)
                 - ".gguf": GGUF format (for llama.cpp / Ollama / LM Studio)
                 - ".onnx": ONNX format (for cross-framework deployment)
+                - ".exe"/".qexe": self-contained executable (runs anywhere)
             format: Explicit format override. One of:
                 - "qmodel" (default): native qai format
                 - "gguf": GGUF container (real GGUF tooling can read it)
                 - "onnx": ONNX standard format
                 - "exl2": EXL2 format (for exllamav2; requires the
                   exllamav2 library and an HF source directory)
+                - "executable": self-contained encrypted executable
+                  (includes model + runtime + tools; runs without Python)
+            **kwargs: Additional arguments for the executable format:
+                - encrypt_key: AES encryption key
+                - sign_key: HMAC-SHA256 signing key
+                - license_key: required license key to run
+                - expires: expiry date (YYYY-MM-DD)
+                - tools: list of @qai.tool functions to bundle
 
         Returns:
             The path written (str), or None on failure.
 
         Example:
-            >>> m = qai.build(technique='random_forest')
-            >>> m.train(X, y)
             >>> m.save("my_model.qmodel")
             >>> m.save("my_model.gguf", format="gguf")
+            >>> m.save("my_agent.exe", format="executable",
+            ...        encrypt_key="secret", tools=[search_web])
         """
         from .persistence import save_model
         if format == "gguf":
@@ -1000,6 +1009,9 @@ class Model:
         elif format == "onnx":
             from .onnx import export_to_onnx
             return export_to_onnx(self, path)
+        elif format == "executable":
+            from ..executable_bundle import create_executable
+            return create_executable(self, path, **kwargs)
         else:
             return save_model(self, path)
 

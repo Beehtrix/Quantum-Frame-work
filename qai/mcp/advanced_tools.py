@@ -33,6 +33,7 @@ from __future__ import annotations
 import ast
 import csv
 import io
+import time
 import json
 import os
 import re
@@ -471,14 +472,25 @@ class CodeTool(Tool):
                                  "document", "execute", "extract_function",
                                  "goto_line", "edit_line", "insert_line",
                                  "delete_lines", "list_symbols", "extract",
-                                 "find", "skim", "rename_symbol"],
+                                 "find", "skim", "rename_symbol",
+                                 "find_in_project", "trace_calls", "rename_in_project",
+                                 "run_project", "debug", "history", "extract_ifs",
+                                 "extract_loops", "sort_symbols", "find_unused",
+                                 "find_dead_code", "project_outline"],
                         "description": "What to do with the code"
                     },
                     "code": {"type": "string", "description": "The code to process"},
                     "language": {"type": "string", "description": "Programming language (default: python)"},
                     "function_name": {"type": "string", "description": "For extract_function"},
+                    "path": {"type": "string", "description": "File or directory path (for project actions)"},
+                    "query": {"type": "string", "description": "Search query"},
+                    "old_name": {"type": "string", "description": "Old symbol name (for rename)"},
+                    "new_name": {"type": "string", "description": "New symbol name (for rename)"},
+                    "symbol": {"type": "string", "description": "Symbol to trace/find"},
+                    "file_pattern": {"type": "string", "description": "File glob pattern (e.g. *.py)"},
+                    "extract_type": {"type": "string", "description": "What to extract: functions, classes, strings, imports, comments, signatures, ifs, loops"},
                 },
-                "required": ["action", "code"]
+                "required": ["action"]
             }
         }
 
@@ -744,7 +756,296 @@ class CodeTool(Tool):
             return {"code": result, "renamed": old_name, "to": new_name,
                     "n_replacements": n_replacements}
 
+        elif action == "find_in_project":
+            # Search across ALL files in a project directory.
+            path = params.get("path", ".")
+            query = params.get("query", "")
+            file_pattern = params.get("file_pattern", "*.py")
+            if not query:
+                return {"error": "query required"}
+            import glob as glob_mod
+            matches = []
+            for fpath in glob_mod.glob(os.path.join(path, "**", file_pattern), recursive=True):
+                try:
+                    with open(fpath, encoding="utf-8", errors="replace") as f:
+                        lines = f.readlines()
+                    for i, line in enumerate(lines):
+                        if query in line:
+                            matches.append({"file": fpath, "line": i + 1, "text": line.strip()})
+                except Exception:
+                    pass
+            return {"matches": matches[:200], "count": len(matches),
+                    "files_searched": len(glob_mod.glob(os.path.join(path, "**", file_pattern), recursive=True))}
+
+        elif action == "trace_calls":
+            # Find all files where a symbol (function/class/method) is called or defined.
+            path = params.get("path", ".")
+            symbol = params.get("symbol", "")
+            if not symbol:
+                return {"error": "symbol required"}
+            import glob as glob_mod
+            definitions = []
+            references = []
+            for fpath in glob_mod.glob(os.path.join(path, "**", "*.py"), recursive=True):
+                try:
+                    with open(fpath, encoding="utf-8", errors="replace") as f:
+                        lines = f.readlines()
+                    for i, line in enumerate(lines):
+                        stripped = line.strip()
+                        # Definition: def symbol( or class symbol
+                        if re.match(rf'(def|class)\s+{re.escape(symbol)}\b', stripped):
+                            definitions.append({"file": fpath, "line": i + 1, "text": stripped})
+                        # Reference: symbol(  (call) or symbol.  (attribute) or symbol =  (assignment)
+                        elif re.search(rf'\b{re.escape(symbol)}\b', stripped) and not stripped.startswith("#"):
+                            if not any(d["file"] == fpath and d["line"] == i + 1 for d in definitions):
+                                references.append({"file": fpath, "line": i + 1, "text": stripped})
+                except Exception:
+                    pass
+            return {"symbol": symbol, "definitions": definitions,
+                    "references": references, "n_definitions": len(definitions),
+                    "n_references": len(references)}
+
+        elif action == "rename_in_project":
+            # Rename a symbol across ALL files in a project.
+            path = params.get("path", ".")
+            old_name = params.get("old_name", "")
+            new_name = params.get("new_name", "")
+            if not old_name or not new_name:
+                return {"error": "old_name and new_name required"}
+            import glob as glob_mod
+            changed_files = []
+            total_replacements = 0
+            for fpath in glob_mod.glob(os.path.join(path, "**", "*.py"), recursive=True):
+                try:
+                    with open(fpath, encoding="utf-8", errors="replace") as f:
+                        content = f.read()
+                    n = len(re.findall(r'\b' + re.escape(old_name) + r'\b', content))
+                    if n > 0:
+                        new_content = re.sub(r'\b' + re.escape(old_name) + r'\b', new_name, content)
+                        with open(fpath, "w", encoding="utf-8") as f:
+                            f.write(new_content)
+                        changed_files.append({"file": fpath, "replacements": n})
+                        total_replacements += n
+                        # Record in history.
+                        self.__class__._record_history(fpath, "rename", old_name, new_name, n)
+                except Exception:
+                    pass
+            return {"changed_files": changed_files, "total_replacements": total_replacements,
+                    "n_files": len(changed_files)}
+
+        elif action == "run_project":
+            # Run every Python file in a project directory, each in a
+            # separate subprocess. Report which files crash and which pass.
+            path = params.get("path", ".")
+            import glob as glob_mod, subprocess
+            results = []
+            for fpath in sorted(glob_mod.glob(os.path.join(path, "**", "*.py"), recursive=True)):
+                if "__pycache__" in fpath:
+                    continue
+                try:
+                    result = subprocess.run(
+                        [sys.executable, fpath], capture_output=True, text=True, timeout=30)
+                    results.append({
+                        "file": fpath, "exit_code": result.returncode,
+                        "passed": result.returncode == 0,
+                        "stderr": result.stderr[:500] if result.returncode != 0 else "",
+                    })
+                except subprocess.TimeoutExpired:
+                    results.append({"file": fpath, "exit_code": -1, "passed": False,
+                                    "stderr": "timed out after 30s"})
+                except Exception as e:
+                    results.append({"file": fpath, "exit_code": -1, "passed": False,
+                                    "stderr": str(e)[:500]})
+            passed = sum(1 for r in results if r["passed"])
+            failed = sum(1 for r in results if not r["passed"])
+            return {"results": results, "total": len(results),
+                    "passed": passed, "failed": failed}
+
+        elif action == "debug":
+            # Run code, capture the error, and return the exact line + context.
+            # The model can use this to see WHERE the error is and fix it.
+            try:
+                exec(code, {"__name__": "__main__"})
+                return {"ok": True, "no_errors": True}
+            except Exception as e:
+                import traceback
+                tb = traceback.extract_tb(e.__traceback__)
+                error_line = tb[-1].lineno if tb else None
+                error_file = tb[-1].filename if tb else None
+                lines = code.splitlines()
+                context = []
+                if error_line and error_line <= len(lines):
+                    start = max(0, error_line - 3)
+                    end = min(len(lines), error_line + 2)
+                    for i in range(start, end):
+                        marker = " >>> " if i == error_line - 1 else "     "
+                        context.append(f"{i+1}{marker}{lines[i]}")
+                return {
+                    "ok": False,
+                    "error_type": type(e).__name__,
+                    "error_message": str(e),
+                    "error_line": error_line,
+                    "error_file": error_file,
+                    "context": "\n".join(context),
+                    "traceback": traceback.format_exc()[:2000],
+                }
+
+        elif action == "history":
+            # Return the history of changes made by this tool.
+            # The tool remembers what it edited, deleted, renamed — so the
+            # model can recall "what did I change?" and even undo.
+            return {"history": self.__class__._get_history(), "n_changes": len(self.__class__._get_history())}
+
+        elif action == "extract_ifs":
+            # Extract all if/elif/else statements from code.
+            try:
+                tree = ast.parse(code)
+            except SyntaxError:
+                return {"error": "syntax error"}
+            ifs = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.If):
+                    lines_list = code.splitlines()
+                    start = node.lineno - 1
+                    end = node.end_lineno if hasattr(node, "end_lineno") else start + 5
+                    if_code = "\n".join(lines_list[start:end])
+                    condition = ast.dump(node.test)[:200]
+                    ifs.append({"line": node.lineno, "condition": condition,
+                                "code": if_code})
+            return {"ifs": ifs, "count": len(ifs)}
+
+        elif action == "extract_loops":
+            # Extract all for/while loops from code.
+            try:
+                tree = ast.parse(code)
+            except SyntaxError:
+                return {"error": "syntax error"}
+            loops = []
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.For, ast.While)):
+                    lines_list = code.splitlines()
+                    start = node.lineno - 1
+                    end = node.end_lineno if hasattr(node, "end_lineno") else start + 5
+                    loop_code = "\n".join(lines_list[start:end])
+                    loop_type = "for" if isinstance(node, ast.For) else "while"
+                    loops.append({"line": node.lineno, "type": loop_type,
+                                  "code": loop_code})
+            return {"loops": loops, "count": len(loops)}
+
+        elif action == "sort_symbols":
+            # List all symbols sorted by name, line, or type.
+            try:
+                tree = ast.parse(code)
+            except SyntaxError:
+                return {"error": "syntax error"}
+            symbols = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef):
+                    symbols.append({"name": node.name, "type": "function",
+                                    "line": node.lineno})
+                elif isinstance(node, ast.ClassDef):
+                    symbols.append({"name": node.name, "type": "class",
+                                    "line": node.lineno})
+            sort_by = params.get("sort_by", "name")  # name, line, type
+            symbols.sort(key=lambda s: s.get(sort_by, s["name"]))
+            return {"symbols": symbols, "count": len(symbols), "sorted_by": sort_by}
+
+        elif action == "find_unused":
+            # Find functions/classes that are defined but never called.
+            try:
+                tree = ast.parse(code)
+            except SyntaxError:
+                return {"error": "syntax error"}
+            # Collect all defined names.
+            defined = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef):
+                    defined.add(node.name)
+                elif isinstance(node, ast.ClassDef):
+                    defined.add(node.name)
+            # Collect all referenced names.
+            referenced = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name):
+                    referenced.add(node.id)
+                elif isinstance(node, ast.Attribute):
+                    referenced.add(node.attr)
+                elif isinstance(node, ast.Call):
+                    if isinstance(node.func, ast.Name):
+                        referenced.add(node.func.id)
+            unused = defined - referenced
+            return {"unused_symbols": sorted(unused), "count": len(unused),
+                    "total_defined": len(defined)}
+
+        elif action == "find_dead_code":
+            # Find code after return/raise/break/continue (unreachable).
+            lines = code.splitlines()
+            dead_lines = []
+            for i, line in enumerate(lines):
+                stripped = line.strip()
+                # Check if this line is after a return/raise in the same block.
+                if i > 0:
+                    prev = lines[i - 1].strip()
+                    if prev.startswith(("return ", "raise ", "break", "continue")):
+                        if stripped and not stripped.startswith(("def ", "class ", "elif ", "else:", "except ", "finally:")):
+                            dead_lines.append({"line": i + 1, "text": line,
+                                               "after": prev})
+            return {"dead_code": dead_lines, "count": len(dead_lines)}
+
+        elif action == "project_outline":
+            # Scan all .py files in a directory and return the full project outline.
+            path = params.get("path", ".")
+            import glob as glob_mod
+            outline = {}
+            for fpath in sorted(glob_mod.glob(os.path.join(path, "**", "*.py"), recursive=True)):
+                if "__pycache__" in fpath:
+                    continue
+                try:
+                    with open(fpath, encoding="utf-8", errors="replace") as f:
+                        file_code = f.read()
+                    tree = ast.parse(file_code)
+                    file_outline = []
+                    for node in ast.iter_child_nodes(tree):
+                        if isinstance(node, ast.FunctionDef):
+                            args = [a.arg for a in node.args.args]
+                            file_outline.append(f"  def {node.name}({', '.join(args)})  # L{node.lineno}")
+                        elif isinstance(node, ast.ClassDef):
+                            file_outline.append(f"class {node.name}:  # L{node.lineno}")
+                            for item in node.body:
+                                if isinstance(item, ast.FunctionDef):
+                                    args = [a.arg for a in item.args.args]
+                                    file_outline.append(f"    def {item.name}({', '.join(args)})  # L{item.lineno}")
+                        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                            if isinstance(node, ast.Import):
+                                file_outline.append(f"import {', '.join(a.name for a in node.names)}")
+                            else:
+                                file_outline.append(f"from {node.module} import ...")
+                    rel_path = os.path.relpath(fpath, path)
+                    outline[rel_path] = file_outline
+                except Exception:
+                    pass
+            return {"outline": outline, "n_files": len(outline)}
+
         return {"error": f"unknown action: {action}"}
+
+    # --- History tracking (the tool remembers what it changed) ---
+    # Class-level so history persists across tool instances.
+    _change_history: list = []
+
+    @classmethod
+    def _record_history(cls, file: str, action: str, old: str = "",
+                         new: str = "", count: int = 0):
+        """Record a change in the tool's history."""
+        cls._change_history.append({
+            "timestamp": time.time(),
+            "file": file, "action": action,
+            "old": old, "new": new, "count": count,
+        })
+
+    @classmethod
+    def _get_history(cls) -> list:
+        """Return the change history."""
+        return cls._change_history
 
     def _format_python(self, code: str) -> str:
         """Simple PEP 8 formatting."""
