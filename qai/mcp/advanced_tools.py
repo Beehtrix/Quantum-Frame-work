@@ -1062,3 +1062,790 @@ __all__ = [
     "DocumentTool", "CodeTool", "DataTool", "WebTool",
     "ImageTool", "ToolMakerTool",
 ]
+
+
+# ============================================================================
+# File System Tool — comprehensive file operations
+# ============================================================================
+class FileSystemTool(Tool):
+    """File system operations tool.
+
+    Provides capabilities for:
+    - List files in a directory (with details)
+    - Copy, move, delete files
+    - Create/remove directories
+    - Get file info (size, modification time, permissions)
+    - Find files by pattern (glob)
+    - Watch a directory for changes
+    - Get disk usage
+    """
+
+    name = "filesystem"
+    description = "File system operations: list, copy, move, delete, mkdir, find, info"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "copy", "move", "delete", "mkdir",
+                                 "rmdir", "info", "find", "disk_usage"],
+                        "description": "File operation to perform"
+                    },
+                    "path": {"type": "string", "description": "File/directory path"},
+                    "dest": {"type": "string", "description": "Destination path (for copy/move)"},
+                    "pattern": {"type": "string", "description": "Glob pattern (for find)"},
+                    "recursive": {"type": "boolean", "description": "Recursive operation"},
+                },
+                "required": ["action", "path"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        import shutil
+        action = params.get("action", "")
+        path = params.get("path", "")
+        recursive = params.get("recursive", False)
+
+        if action == "list":
+            if not os.path.exists(path):
+                return {"error": f"path not found: {path}"}
+            if os.path.isfile(path):
+                return {"files": [path], "count": 1}
+            entries = []
+            for name in sorted(os.listdir(path)):
+                full = os.path.join(path, name)
+                stat = os.stat(full)
+                entries.append({
+                    "name": name,
+                    "type": "dir" if os.path.isdir(full) else "file",
+                    "size": stat.st_size if os.path.isfile(full) else 0,
+                    "modified": stat.st_mtime,
+                })
+            return {"entries": entries, "count": len(entries)}
+
+        elif action == "copy":
+            dest = params.get("dest")
+            if not dest:
+                return {"error": "dest required for copy"}
+            try:
+                if os.path.isdir(path):
+                    shutil.copytree(path, dest)
+                else:
+                    shutil.copy2(path, dest)
+                return {"ok": True, "from": path, "to": dest}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "move":
+            dest = params.get("dest")
+            if not dest:
+                return {"error": "dest required for move"}
+            try:
+                shutil.move(path, dest)
+                return {"ok": True, "from": path, "to": dest}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "delete":
+            try:
+                if os.path.isdir(path):
+                    shutil.rmtree(path) if recursive else os.rmdir(path)
+                else:
+                    os.unlink(path)
+                return {"ok": True, "deleted": path}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "mkdir":
+            try:
+                os.makedirs(path, exist_ok=True)
+                return {"ok": True, "created": path}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "rmdir":
+            try:
+                os.rmdir(path)  # only works if empty
+                return {"ok": True, "removed": path}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "info":
+            if not os.path.exists(path):
+                return {"error": f"path not found: {path}"}
+            stat = os.stat(path)
+            return {
+                "path": path,
+                "type": "dir" if os.path.isdir(path) else "file",
+                "size": stat.st_size,
+                "modified": stat.st_mtime,
+                "created": stat.st_ctime,
+                "permissions": oct(stat.st_mode)[-3:],
+                "owner_uid": stat.st_uid,
+            }
+
+        elif action == "find":
+            import glob as glob_mod
+            pattern = params.get("pattern", "*")
+            search = os.path.join(path, "**", pattern) if recursive else os.path.join(path, pattern)
+            matches = glob_mod.glob(search, recursive=recursive)
+            return {"matches": matches, "count": len(matches)}
+
+        elif action == "disk_usage":
+            if os.path.isfile(path):
+                return {"size": os.path.getsize(path)}
+            total = 0
+            n_files = 0
+            n_dirs = 0
+            for dirpath, dirnames, filenames in os.walk(path):
+                n_dirs += len(dirnames)
+                for f in filenames:
+                    fp = os.path.join(dirpath, f)
+                    try:
+                        total += os.path.getsize(fp)
+                        n_files += 1
+                    except OSError:
+                        pass
+            return {"size": total, "n_files": n_files, "n_dirs": n_dirs}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# ============================================================================
+# Process Tool — run system commands and manage processes
+# ============================================================================
+class ProcessTool(Tool):
+    """Process execution tool.
+
+    Provides capabilities for:
+    - Run shell commands (with timeout, capture output)
+    - Run Python code in a subprocess
+    - List running processes
+    - Kill processes by PID or name
+    - Get process info
+    - Set environment variables
+
+    The model can use this to compile code, run tests, install packages,
+    manage services — any system-level task.
+    """
+
+    name = "process"
+    description = "Run commands, manage processes, execute system tasks"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["run", "run_python", "list", "kill", "info"],
+                        "description": "Process action"
+                    },
+                    "command": {"type": "string", "description": "Command to run (for run)"},
+                    "code": {"type": "string", "description": "Python code (for run_python)"},
+                    "timeout": {"type": "integer", "description": "Timeout in seconds (default 30)"},
+                    "cwd": {"type": "string", "description": "Working directory"},
+                    "env": {"type": "object", "description": "Environment variables"},
+                    "pid": {"type": "integer", "description": "Process ID (for kill/info)"},
+                    "name": {"type": "string", "description": "Process name (for kill by name)"},
+                },
+                "required": ["action"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        action = params.get("action", "")
+
+        if action == "run":
+            command = params.get("command", "")
+            timeout = params.get("timeout", 30)
+            cwd = params.get("cwd")
+            env = params.get("env")
+            if not command:
+                return {"error": "command required"}
+            try:
+                full_env = os.environ.copy()
+                if env:
+                    full_env.update(env)
+                result = subprocess.run(
+                    command, shell=True, capture_output=True, text=True,
+                    timeout=timeout, cwd=cwd, env=full_env)
+                return {
+                    "exit_code": result.returncode,
+                    "stdout": result.stdout[:5000],
+                    "stderr": result.stderr[:5000],
+                }
+            except subprocess.TimeoutExpired:
+                return {"error": f"command timed out after {timeout}s"}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "run_python":
+            code = params.get("code", "")
+            timeout = params.get("timeout", 30)
+            if not code:
+                return {"error": "code required"}
+            try:
+                result = subprocess.run(
+                    [sys.executable, "-c", code],
+                    capture_output=True, text=True, timeout=timeout)
+                return {
+                    "exit_code": result.returncode,
+                    "stdout": result.stdout[:5000],
+                    "stderr": result.stderr[:5000],
+                }
+            except subprocess.TimeoutExpired:
+                return {"error": f"Python execution timed out after {timeout}s"}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "list":
+            # Use ps on Unix, tasklist on Windows.
+            try:
+                if sys.platform == "win32":
+                    result = subprocess.run(
+                        ["tasklist"], capture_output=True, text=True, timeout=10)
+                else:
+                    result = subprocess.run(
+                        ["ps", "aux"], capture_output=True, text=True, timeout=10)
+                lines = result.stdout.strip().splitlines()
+                # Return first 50 lines.
+                return {"processes": lines[:50], "count": len(lines)}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "kill":
+            pid = params.get("pid")
+            name = params.get("name")
+            try:
+                if pid:
+                    os.kill(pid, 9)
+                    return {"ok": True, "killed_pid": pid}
+                elif name:
+                    result = subprocess.run(
+                        ["pkill", "-f", name], capture_output=True, text=True)
+                    return {"ok": result.returncode == 0, "name": name}
+                return {"error": "pid or name required"}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "info":
+            pid = params.get("pid")
+            if not pid:
+                return {"error": "pid required"}
+            try:
+                import psutil
+                p = psutil.Process(pid)
+                return {
+                    "pid": pid,
+                    "name": p.name(),
+                    "status": p.status(),
+                    "cpu_percent": p.cpu_percent(),
+                    "memory_mb": p.memory_info().rss / 1024 / 1024,
+                    "create_time": p.create_time(),
+                }
+            except ImportError:
+                return {"error": "psutil not installed"}
+            except Exception as e:
+                return {"error": str(e)}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# ============================================================================
+# Testing Tool — run tests and generate test cases
+# ============================================================================
+class TestingTool(Tool):
+    """Testing tool.
+
+    Provides capabilities for:
+    - Run test files (pytest, unittest)
+    - Generate test stubs from source code
+    - Run tests and parse results
+    - Generate test coverage reports
+    - Create mock objects
+    """
+
+    name = "testing"
+    description = "Run tests, generate test stubs, parse results, coverage"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["run", "generate", "parse_results"],
+                        "description": "Testing action"
+                    },
+                    "path": {"type": "string", "description": "Test file or directory"},
+                    "code": {"type": "string", "description": "Source code (for generate)"},
+                    "module_name": {"type": "string", "description": "Module name (for generate)"},
+                    "verbose": {"type": "boolean", "description": "Verbose output"},
+                },
+                "required": ["action"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        action = params.get("action", "")
+
+        if action == "run":
+            path = params.get("path", ".")
+            verbose = params.get("verbose", False)
+            try:
+                cmd = [sys.executable, "-m", "pytest", path, "--tb=short", "-q"]
+                if verbose:
+                    cmd.append("-v")
+                result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+                # Parse pass/fail count.
+                output = result.stdout
+                import re
+                match = re.search(r"(\d+) passed", output)
+                passed = int(match.group(1)) if match else 0
+                match = re.search(r"(\d+) failed", output)
+                failed = int(match.group(1)) if match else 0
+                match = re.search(r"(\d+) error", output)
+                errors = int(match.group(1)) if match else 0
+                return {
+                    "exit_code": result.returncode,
+                    "passed": passed,
+                    "failed": failed,
+                    "errors": errors,
+                    "output": output[:5000],
+                    "stderr": result.stderr[:2000],
+                }
+            except subprocess.TimeoutExpired:
+                return {"error": "tests timed out after 120s"}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "generate":
+            code = params.get("code", "")
+            module_name = params.get("module_name", "module")
+            if not code:
+                return {"error": "code required for generate"}
+            try:
+                tree = ast.parse(code)
+            except SyntaxError as e:
+                return {"error": f"syntax error: {e}"}
+
+            # Extract functions and classes.
+            functions = []
+            classes = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef) and not node.name.startswith("_"):
+                    args = [a.arg for a in node.args.args]
+                    functions.append({"name": node.name, "args": args})
+                elif isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+                    methods = []
+                    for item in node.body:
+                        if isinstance(item, ast.FunctionDef) and not item.name.startswith("_"):
+                            args = [a.arg for a in item.args.args]
+                            methods.append({"name": item.name, "args": args})
+                    classes.append({"name": node.name, "methods": methods})
+
+            # Generate test stubs.
+            lines = [f'"""Tests for {module_name}."""', "", "import unittest", f"from {module_name} import *", "", ""]
+            for func in functions:
+                lines.append(f"class Test{func['name'].title()}(unittest.TestCase):")
+                lines.append(f'    """Tests for {func["name"]}()."""')
+                lines.append("")
+                lines.append(f"    def test_{func['name']}_basic(self):")
+                lines.append(f'        """Test {func["name"]} with basic input."""')
+                lines.append(f"        # TODO: implement test")
+                lines.append(f"        result = {func['name']}()")
+                lines.append(f"        self.assertIsNotNone(result)")
+                lines.append("")
+                lines.append(f"    def test_{func['name']}_edge_cases(self):")
+                lines.append(f'        """Test {func["name"]} with edge cases."""')
+                lines.append(f"        # TODO: add edge case tests")
+                lines.append(f"        pass")
+                lines.append("")
+            for cls in classes:
+                lines.append(f"class Test{cls['name']}(unittest.TestCase):")
+                lines.append(f'    """Tests for {cls["name"]} class."""')
+                lines.append("")
+                lines.append("    def setUp(self):")
+                lines.append(f'        """Set up test fixtures."""')
+                lines.append(f"        # self.obj = {cls['name']}()")
+                lines.append("        pass")
+                lines.append("")
+                for method in cls['methods']:
+                    lines.append(f"    def test_{method['name']}(self):")
+                    lines.append(f'        """Test {method["name"]}()."""')
+                    lines.append(f"        # TODO: implement test")
+                    lines.append(f"        pass")
+                    lines.append("")
+            lines.append("if __name__ == '__main__':")
+            lines.append("    unittest.main()")
+            lines.append("")
+
+            return {"test_code": "\n".join(lines)}
+
+        elif action == "parse_results":
+            output = params.get("code", "")
+            import re
+            match = re.search(r"(\d+) passed", output)
+            passed = int(match.group(1)) if match else 0
+            match = re.search(r"(\d+) failed", output)
+            failed = int(match.group(1)) if match else 0
+            match = re.search(r"(\d+) error", output)
+            errors = int(match.group(1)) if match else 0
+            return {"passed": passed, "failed": failed, "errors": errors}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# ============================================================================
+# Notification Tool — send notifications (email, Slack, webhook)
+# ============================================================================
+class NotifyTool(Tool):
+    """Notification tool.
+
+    Provides capabilities for:
+    - Send email (via SMTP)
+    - Send Slack messages (via webhook)
+    - Send generic webhook notifications
+    - Send desktop notifications
+    """
+
+    name = "notify"
+    description = "Send notifications: email, Slack, webhook, desktop"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["email", "slack", "webhook", "desktop"],
+                        "description": "Notification type"
+                    },
+                    "to": {"type": "string", "description": "Recipient (email or channel)"},
+                    "subject": {"type": "string", "description": "Subject (for email)"},
+                    "message": {"type": "string", "description": "Message body"},
+                    "webhook_url": {"type": "string", "description": "Webhook URL (for slack/webhook)"},
+                    "from": {"type": "string", "description": "Sender email"},
+                    "smtp_host": {"type": "string", "description": "SMTP server host"},
+                    "smtp_port": {"type": "integer", "description": "SMTP server port"},
+                },
+                "required": ["action", "message"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        action = params.get("action", "")
+        message = params.get("message", "")
+
+        if action == "email":
+            import smtplib
+            from email.mime.text import MIMEText
+            to = params.get("to", "")
+            subject = params.get("subject", "qai notification")
+            sender = params.get("from", "qai@localhost")
+            smtp_host = params.get("smtp_host", "localhost")
+            smtp_port = params.get("smtp_port", 25)
+            if not to:
+                return {"error": "to (recipient email) required"}
+            try:
+                msg = MIMEText(message)
+                msg["Subject"] = subject
+                msg["From"] = sender
+                msg["To"] = to
+                with smtplib.SMTP(smtp_host, smtp_port) as server:
+                    server.sendmail(sender, [to], msg.as_string())
+                return {"ok": True, "sent_to": to}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "slack":
+            webhook_url = params.get("webhook_url", "")
+            if not webhook_url:
+                return {"error": "webhook_url required for slack"}
+            try:
+                data = json.dumps({"text": message}).encode()
+                req = urllib.request.Request(webhook_url, data=data,
+                                              headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    return {"ok": resp.status == 200, "status": resp.status}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "webhook":
+            webhook_url = params.get("webhook_url", "")
+            if not webhook_url:
+                return {"error": "webhook_url required"}
+            try:
+                data = json.dumps({"message": message, "timestamp": time.time()}).encode()
+                req = urllib.request.Request(webhook_url, data=data,
+                                              headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    return {"ok": resp.status == 200, "status": resp.status}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "desktop":
+            try:
+                if sys.platform == "darwin":
+                    subprocess.run([
+                        "osascript", "-e",
+                        f'display notification "{message}" with title "qai"'
+                    ], timeout=5)
+                elif sys.platform.startswith("linux"):
+                    subprocess.run(["notify-send", "qai", message], timeout=5)
+                elif sys.platform == "win32":
+                    # PowerShell toast notification
+                    subprocess.run([
+                        "powershell", "-Command",
+                        f'[System.Reflection.Assembly]::LoadWithPartialName("System.Windows.Forms"); '
+                        f'[System.Windows.Forms.MessageBox]::Show("{message}", "qai")'
+                    ], timeout=10)
+                return {"ok": True}
+            except Exception as e:
+                return {"error": str(e)}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# ============================================================================
+# Chart Tool — generate charts and visualizations
+# ============================================================================
+class ChartTool(Tool):
+    """Chart generation tool.
+
+    Provides capabilities for:
+    - Generate bar, line, pie, scatter, histogram charts
+    - Save as PNG/SVG
+    - Create dashboards (multiple charts)
+    - Generate charts from CSV/JSON data
+
+    Uses matplotlib (if installed) or a text-based fallback.
+    """
+
+    name = "chart"
+    description = "Generate charts: bar, line, pie, scatter, histogram (matplotlib or text)"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["bar", "line", "pie", "scatter", "histogram"],
+                        "description": "Chart type"
+                    },
+                    "data": {"type": "array", "description": "Data values"},
+                    "labels": {"type": "array", "description": "Labels for data points"},
+                    "title": {"type": "string", "description": "Chart title"},
+                    "x_label": {"type": "string", "description": "X-axis label"},
+                    "y_label": {"type": "string", "description": "Y-axis label"},
+                    "output_path": {"type": "string", "description": "Save path (PNG/SVG)"},
+                    "x_data": {"type": "array", "description": "X values (for scatter)"},
+                    "y_data": {"type": "array", "description": "Y values (for scatter)"},
+                },
+                "required": ["action", "data"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        action = params.get("action", "")
+        data = params.get("data", [])
+        title = params.get("title", "")
+        output_path = params.get("output_path")
+
+        try:
+            import matplotlib
+            matplotlib.use("Agg")  # non-interactive backend
+            import matplotlib.pyplot as plt
+
+            fig, ax = plt.subplots(figsize=(8, 5))
+
+            if action == "bar":
+                labels = params.get("labels", [str(i) for i in range(len(data))])
+                ax.bar(labels, data)
+            elif action == "line":
+                labels = params.get("labels", list(range(len(data))))
+                ax.plot(labels, data, marker="o")
+            elif action == "pie":
+                labels = params.get("labels", [str(i) for i in range(len(data))])
+                ax.pie(data, labels=labels, autopct="%1.1f%%")
+            elif action == "scatter":
+                x_data = params.get("x_data", list(range(len(data))))
+                y_data = data
+                ax.scatter(x_data, y_data)
+            elif action == "histogram":
+                ax.hist(data, bins=min(20, len(data)))
+
+            if title:
+                ax.set_title(title)
+            if params.get("x_label"):
+                ax.set_xlabel(params["x_label"])
+            if params.get("y_label"):
+                ax.set_ylabel(params["y_label"])
+
+            if not output_path:
+                import tempfile
+                output_path = tempfile.mktemp(suffix=".png")
+            fig.savefig(output_path, dpi=100, bbox_inches="tight")
+            plt.close(fig)
+            return {"ok": True, "path": output_path, "type": action}
+        except ImportError:
+            # Text-based fallback.
+            if action == "bar":
+                lines = [title or "Bar Chart", ""]
+                max_val = max(data) if data else 1
+                labels = params.get("labels", [str(i) for i in range(len(data))])
+                for label, val in zip(labels, data):
+                    bar_len = int(val / max_val * 40) if max_val > 0 else 0
+                    lines.append(f"{label:>10} | {'#' * bar_len} {val}")
+                return {"text_chart": "\n".join(lines)}
+            return {"error": "matplotlib not installed and text fallback only supports bar charts"}
+        except Exception as e:
+            return {"error": str(e)}
+
+
+# ============================================================================
+# PDF Tool — generate PDF documents
+# ============================================================================
+class PDFTool(Tool):
+    """PDF generation tool.
+
+    Provides capabilities for:
+    - Create PDF documents from text
+    - Add headings, paragraphs, lists
+    - Add tables
+    - Add images
+    - Merge PDFs
+
+    Uses reportlab (if installed) or a minimal fallback.
+    """
+
+    name = "pdf"
+    description = "Generate PDF documents: text, headings, tables, images"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["create", "merge"],
+                        "description": "PDF action"
+                    },
+                    "output_path": {"type": "string", "description": "Output PDF path"},
+                    "title": {"type": "string", "description": "Document title"},
+                    "content": {"type": "array", "description": "Content blocks: [{type, text}]"},
+                    "pdf_paths": {"type": "array", "description": "PDFs to merge (for merge)"},
+                },
+                "required": ["action", "output_path"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        action = params.get("action", "")
+        output_path = params.get("output_path", "")
+
+        if action == "create":
+            title = params.get("title", "Document")
+            content = params.get("content", [])
+            try:
+                from reportlab.lib.pagesizes import letter
+                from reportlab.lib.styles import getSampleStyleSheet
+                from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table
+                from reportlab.lib.units import inch
+
+                doc = SimpleDocTemplate(output_path, pagesize=letter)
+                styles = getSampleStyleSheet()
+                story = []
+
+                story.append(Paragraph(title, styles["Title"]))
+                story.append(Spacer(1, 0.2 * inch))
+
+                for block in content:
+                    btype = block.get("type", "paragraph")
+                    text = block.get("text", "")
+                    if btype == "heading":
+                        story.append(Paragraph(text, styles["Heading1"]))
+                    elif btype == "subheading":
+                        story.append(Paragraph(text, styles["Heading2"]))
+                    elif btype == "paragraph":
+                        story.append(Paragraph(text, styles["Normal"]))
+                    elif btype == "list_item":
+                        story.append(Paragraph(f"• {text}", styles["Normal"]))
+                    elif btype == "table":
+                        # Table data is a list of rows.
+                        rows = block.get("rows", [])
+                        if rows:
+                            t = Table(rows)
+                            story.append(t)
+                    story.append(Spacer(1, 0.1 * inch))
+
+                doc.build(story)
+                return {"ok": True, "path": output_path, "n_blocks": len(content)}
+            except ImportError:
+                # Fallback: write a text file with .pdf extension (not a real PDF).
+                with open(output_path, "w") as f:
+                    f.write(f"{title}\n{'='*40}\n\n")
+                    for block in content:
+                        f.write(f"{block.get('text', '')}\n\n")
+                return {"ok": True, "path": output_path, "note": "reportlab not installed — wrote text file"}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "merge":
+            pdf_paths = params.get("pdf_paths", [])
+            if not pdf_paths:
+                return {"error": "pdf_paths required for merge"}
+            try:
+                from PyPDF2 import PdfMerger
+                merger = PdfMerger()
+                for path in pdf_paths:
+                    merger.append(path)
+                merger.write(output_path)
+                merger.close()
+                return {"ok": True, "path": output_path, "merged": len(pdf_paths)}
+            except ImportError:
+                return {"error": "PyPDF2 not installed for PDF merging"}
+            except Exception as e:
+                return {"error": str(e)}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# Register the new tools.
+tool_registry.register_class("filesystem", FileSystemTool)
+tool_registry.register_class("process", ProcessTool)
+tool_registry.register_class("testing", TestingTool)
+tool_registry.register_class("notify", NotifyTool)
+tool_registry.register_class("chart", ChartTool)
+tool_registry.register_class("pdf", PDFTool)
+
+
+# Update __all__
+__all__ = [
+    "DocumentTool", "CodeTool", "DataTool", "WebTool",
+    "ImageTool", "ToolMakerTool",
+    "FileSystemTool", "ProcessTool", "TestingTool",
+    "NotifyTool", "ChartTool", "PDFTool",
+]

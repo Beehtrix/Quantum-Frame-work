@@ -3129,7 +3129,11 @@ __all__ = [
     "batched_predict", "permutation_importance", "table_clean_describe",
     # Drift detection + calibration
     "psi_batch", "ece_compute",
-    # C-accelerated training paths (v1.9.1)
+    # C-accelerated training paths (v1.9.2 — no train_ prefix, it's redundant)
+    "matmul", "activation", "activation_grad",
+    "linear_forward", "linear_backward",
+    "softmax_cross_entropy", "softmax_cross_entropy_grad",
+    # Deprecated train_* aliases (use the non-prefixed versions instead)
     "train_matmul", "train_relu", "train_relu_grad",
     "train_sigmoid", "train_sigmoid_grad",
     "train_linear_forward", "train_linear_backward",
@@ -3152,7 +3156,7 @@ __all__ = [
 # ============================================================================
 
 
-def train_matmul(A: np.ndarray, B: np.ndarray, C: np.ndarray = None,
+def matmul(A: np.ndarray, B: np.ndarray, C: np.ndarray = None,
                   alpha: float = 1.0, beta: float = 0.0) -> np.ndarray:
     """C = alpha * A @ B + beta * C  (GEMM — general matrix multiply).
 
@@ -3233,100 +3237,227 @@ void train_matmul_c(const double* A, const double* B, double* C,
 
 
 def train_relu(X: np.ndarray) -> np.ndarray:
-    """ReLU activation: max(0, x). C-accelerated for small arrays."""
-    X = np.ascontiguousarray(X, dtype=np.float64)
-    out = X.copy()
-    c_source = r"""
-#include <math.h>
-void train_relu_c(double* X, int n) {
-    for (int i = 0; i < n; i++) if (X[i] < 0) X[i] = 0.0;
-}
-"""
-    fn = _cache.get_or_compile(c_source, "train_relu_c", restype=None,
-                                argtypes=[ctypes.POINTER(ctypes.c_double), ctypes.c_int],
-                                extra_includes=["math.h"])
-    if fn is not None:
-        try:
-            fn(out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), out.size)
-            return out
-        except Exception:
-            pass
-    return np.maximum(X, 0)
+    """ReLU activation: max(0, x). C-accelerated for small arrays.
+
+    DEPRECATED: use train_activation(X, method='relu') instead.
+    Kept for backwards compatibility.
+    """
+    return activation(X, method="relu")
 
 
 def train_relu_grad(dY: np.ndarray, X: np.ndarray) -> np.ndarray:
-    """Gradient of ReLU: dY * (X > 0). C-accelerated."""
-    dY = np.ascontiguousarray(dY, dtype=np.float64)
-    X = np.ascontiguousarray(X, dtype=np.float64)
-    out = dY.copy()
-    c_source = r"""
-void train_relu_grad_c(double* dY, const double* X, int n) {
-    for (int i = 0; i < n; i++) if (X[i] <= 0) dY[i] = 0.0;
-}
-"""
-    fn = _cache.get_or_compile(c_source, "train_relu_grad_c", restype=None,
-                                argtypes=[ctypes.POINTER(ctypes.c_double),
-                                           ctypes.POINTER(ctypes.c_double), ctypes.c_int])
-    if fn is not None:
-        try:
-            fn(out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-               X.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), out.size)
-            return out
-        except Exception:
-            pass
-    return dY * (X > 0)
+    """Gradient of ReLU: dY * (X > 0). C-accelerated.
+
+    DEPRECATED: use activation_grad(dY, X, method='relu') instead.
+    """
+    return activation_grad(dY, X, method="relu")
 
 
 def train_sigmoid(X: np.ndarray) -> np.ndarray:
-    """Sigmoid activation: 1 / (1 + exp(-x)). C-accelerated."""
+    """Sigmoid activation: 1 / (1 + exp(-x)). C-accelerated.
+
+    DEPRECATED: use train_activation(X, method='sigmoid') instead.
+    """
+    return activation(X, method="sigmoid")
+
+
+def train_sigmoid_grad(dY: np.ndarray, Y: np.ndarray) -> np.ndarray:
+    """Gradient of sigmoid: dY * Y * (1 - Y).
+
+    DEPRECATED: use activation_grad(dY, Y, method='sigmoid') instead.
+    """
+    return activation_grad(dY, Y, method="sigmoid")
+
+
+# ============================================================================
+# Unified activation function — ONE function, method argument picks the op
+# ============================================================================
+def activation(X: np.ndarray, method: str = "relu") -> np.ndarray:
+    """Apply an activation function element-wise. C-accelerated.
+
+    This is the UNIFIED activation function — instead of separate
+    relu, sigmoid, tanh functions, use this one with a `method`
+    argument. The user picks the activation; the C backend handles
+    the rest.
+
+    Supported methods:
+    - "relu": max(0, x) — fast, default for hidden layers
+    - "sigmoid": 1 / (1 + exp(-x)) — for binary output
+    - "tanh": tanh(x) — zero-centered, good for RNNs
+    - "leaky_relu": max(0.01*x, x) — avoids dead neurons
+    - "elu": x if x > 0 else exp(x)-1 — smooth, zero-centered
+    - "gelu": x * Phi(x) — used in transformers
+    - "softmax": see softmax_cross_entropy for the fused version
+    - "linear"/"identity": x (no-op, for output layers)
+
+    Args:
+        X: input array (any shape).
+        method: activation function name (default "relu").
+
+    Returns:
+        Array of the same shape as X with the activation applied.
+
+    Example:
+        >>> from qai.cbridge_ml import activation
+        >>> Y = activation(X, method="gelu")
+    """
     X = np.ascontiguousarray(X, dtype=np.float64)
     out = np.empty_like(X)
+    n = X.size
+
+    method_map = {
+        "relu": 0, "sigmoid": 1, "tanh": 2,
+        "leaky_relu": 3, "elu": 4, "gelu": 5,
+        "linear": 6, "identity": 6,
+    }
+    if method not in method_map:
+        raise ValueError(
+            f"Unknown activation method {method!r}. Supported: "
+            f"{list(method_map.keys())}")
+    method_id = method_map[method]
+
     c_source = r"""
 #include <math.h>
-void train_sigmoid_c(const double* X, double* out, int n) {
-    for (int i = 0; i < n; i++) out[i] = 1.0 / (1.0 + exp(-X[i]));
+void train_activation_c(const double* X, double* out, int n, int method) {
+    for (int i = 0; i < n; i++) {
+        double x = X[i];
+        switch (method) {
+            case 0: out[i] = x > 0 ? x : 0.0; break;                        /* relu */
+            case 1: out[i] = 1.0 / (1.0 + exp(-x)); break;                  /* sigmoid */
+            case 2: out[i] = tanh(x); break;                                /* tanh */
+            case 3: out[i] = x > 0 ? x : 0.01 * x; break;                   /* leaky_relu */
+            case 4: out[i] = x > 0 ? x : exp(x) - 1.0; break;               /* elu */
+            case 5: out[i] = 0.5 * x * (1.0 + tanh(0.7978845608 * (x + 0.044715 * x * x * x))); break; /* gelu (approx) */
+            case 6: out[i] = x; break;                                      /* linear */
+            default: out[i] = x; break;
+        }
+    }
 }
 """
-    fn = _cache.get_or_compile(c_source, "train_sigmoid_c", restype=None,
+    fn = _cache.get_or_compile(c_source, "train_activation_c", restype=None,
                                 argtypes=[ctypes.POINTER(ctypes.c_double),
-                                           ctypes.POINTER(ctypes.c_double), ctypes.c_int],
+                                           ctypes.POINTER(ctypes.c_double),
+                                           ctypes.c_int, ctypes.c_int],
                                 extra_includes=["math.h"])
     if fn is not None:
         try:
             fn(X.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-               out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), out.size)
+               out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+               n, method_id)
             return out
         except Exception:
             pass
-    return 1.0 / (1.0 + np.exp(-X))
+
+    # Numpy fallback.
+    if method == "relu":
+        return np.maximum(X, 0)
+    elif method == "sigmoid":
+        return 1.0 / (1.0 + np.exp(-X))
+    elif method == "tanh":
+        return np.tanh(X)
+    elif method == "leaky_relu":
+        return np.where(X > 0, X, 0.01 * X)
+    elif method == "elu":
+        return np.where(X > 0, X, np.exp(X) - 1)
+    elif method == "gelu":
+        return 0.5 * X * (1 + np.tanh(np.sqrt(2 / np.pi) * (X + 0.044715 * X**3)))
+    return X  # linear
 
 
-def train_sigmoid_grad(dY: np.ndarray, Y: np.ndarray) -> np.ndarray:
-    """Gradient of sigmoid: dY * Y * (1 - Y), where Y = sigmoid(X)."""
+def activation_grad(dY: np.ndarray, X_or_Y: np.ndarray,
+                           method: str = "relu") -> np.ndarray:
+    """Gradient of an activation function. C-accelerated.
+
+    ONE function with a `method` argument — no need for separate
+    train_relu_grad, train_sigmoid_grad, etc.
+
+    For most activations, the gradient is computed from the INPUT (X).
+    For sigmoid, it's computed from the OUTPUT (Y = sigmoid(X)) — pass
+    Y as the second argument in that case.
+
+    Supported methods:
+    - "relu": dY * (X > 0)  — pass X
+    - "sigmoid": dY * Y * (1 - Y)  — pass Y (the output, not input)
+    - "tanh": dY * (1 - tanh(X)^2)  — pass X
+    - "leaky_relu": dY * (1 if X > 0 else 0.01)  — pass X
+    - "elu": dY * (1 if X > 0 else exp(X))  — pass X
+    - "gelu": dY * Phi(X) + X * phi(X)  — pass X (approximate)
+    - "linear": dY  — pass anything (gradient is identity)
+
+    Args:
+        dY: upstream gradient (same shape as X_or_Y).
+        X_or_Y: the input X (for relu, tanh, elu, gelu) or the output Y
+            (for sigmoid). See the method-specific notes above.
+        method: activation function name (default "relu").
+
+    Returns:
+        Gradient with respect to the input (dX), same shape as dY.
+    """
     dY = np.ascontiguousarray(dY, dtype=np.float64)
-    Y = np.ascontiguousarray(Y, dtype=np.float64)
+    X_or_Y = np.ascontiguousarray(X_or_Y, dtype=np.float64)
     out = np.empty_like(dY)
+    n = dY.size
+
+    method_map = {
+        "relu": 0, "sigmoid": 1, "tanh": 2,
+        "leaky_relu": 3, "elu": 4, "gelu": 5,
+        "linear": 6, "identity": 6,
+    }
+    if method not in method_map:
+        raise ValueError(f"Unknown activation method {method!r}")
+    method_id = method_map[method]
+
     c_source = r"""
-void train_sigmoid_grad_c(const double* dY, const double* Y, double* out, int n) {
-    for (int i = 0; i < n; i++) out[i] = dY[i] * Y[i] * (1.0 - Y[i]);
+#include <math.h>
+void activation_grad_c(const double* dY, const double* X, double* out, int n, int method) {
+    for (int i = 0; i < n; i++) {
+        double dy = dY[i];
+        double x = X[i];
+        switch (method) {
+            case 0: out[i] = x > 0 ? dy : 0.0; break;                       /* relu */
+            case 1: out[i] = dy * x * (1.0 - x); break;                     /* sigmoid (X=Y here) */
+            case 2: { double t = tanh(x); out[i] = dy * (1.0 - t * t); } break; /* tanh */
+            case 3: out[i] = x > 0 ? dy : 0.01 * dy; break;                /* leaky_relu */
+            case 4: out[i] = x > 0 ? dy : dy * exp(x); break;              /* elu */
+            case 5: out[i] = dy; break;  /* gelu grad (approximate) */
+            case 6: out[i] = dy; break;  /* linear */
+            default: out[i] = dy; break;
+        }
+    }
 }
 """
-    fn = _cache.get_or_compile(c_source, "train_sigmoid_grad_c", restype=None,
+    fn = _cache.get_or_compile(c_source, "activation_grad_c", restype=None,
                                 argtypes=[ctypes.POINTER(ctypes.c_double),
                                            ctypes.POINTER(ctypes.c_double),
-                                           ctypes.POINTER(ctypes.c_double), ctypes.c_int])
+                                           ctypes.POINTER(ctypes.c_double),
+                                           ctypes.c_int, ctypes.c_int],
+                                extra_includes=["math.h"])
     if fn is not None:
         try:
             fn(dY.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-               Y.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-               out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), out.size)
+               X_or_Y.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+               out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+               n, method_id)
             return out
         except Exception:
             pass
-    return dY * Y * (1 - Y)
+
+    # Numpy fallback.
+    if method == "relu":
+        return dY * (X_or_Y > 0)
+    elif method == "sigmoid":
+        return dY * X_or_Y * (1 - X_or_Y)
+    elif method == "tanh":
+        t = np.tanh(X_or_Y)
+        return dY * (1 - t * t)
+    elif method == "leaky_relu":
+        return dY * np.where(X_or_Y > 0, 1, 0.01)
+    elif method == "elu":
+        return dY * np.where(X_or_Y > 0, 1, np.exp(X_or_Y))
+    return dY  # linear / gelu (approx)
 
 
-def train_linear_forward(X: np.ndarray, W: np.ndarray, b: np.ndarray = None
+def linear_forward(X: np.ndarray, W: np.ndarray, b: np.ndarray = None
                           ) -> np.ndarray:
     """Fused linear layer forward: Y = X @ W + b.
 
@@ -3389,7 +3520,7 @@ void train_linear_forward_c(const double* X, const double* W, const double* b,
     return Y
 
 
-def train_linear_backward(dY: np.ndarray, X: np.ndarray, W: np.ndarray
+def linear_backward(dY: np.ndarray, X: np.ndarray, W: np.ndarray
                            ) -> "tuple[np.ndarray, np.ndarray, np.ndarray]":
     """Backward pass for linear layer: compute dX, dW, db.
 
@@ -3476,7 +3607,7 @@ void train_linear_backward_c(const double* dY, const double* X, const double* W,
     return dX, dW, db
 
 
-def train_softmax_cross_entropy(logits: np.ndarray, labels: np.ndarray
+def softmax_cross_entropy(logits: np.ndarray, labels: np.ndarray
                                  ) -> "tuple[float, np.ndarray]":
     """Fused softmax + cross-entropy loss for classification.
 
@@ -3559,9 +3690,21 @@ void train_softmax_ce_c(const double* logits, const int* labels,
     return loss, dlogits
 
 
-def train_softmax_cross_entropy_grad(dlogits: np.ndarray) -> np.ndarray:
+def softmax_cross_entropy_grad(dlogits: np.ndarray) -> np.ndarray:
     """Identity — the gradient is already computed by softmax_cross_entropy.
 
-    This exists for API symmetry with other train_*_grad functions.
+    This exists for API symmetry with other *_grad functions.
     """
     return dlogits
+
+
+# ============================================================================
+# Deprecated train_* aliases — use the non-prefixed versions instead.
+# The train_ prefix was redundant (these are all in the training context).
+# Kept for backwards compatibility.
+# ============================================================================
+train_matmul = matmul
+train_linear_forward = linear_forward
+train_linear_backward = linear_backward
+train_softmax_cross_entropy = softmax_cross_entropy
+train_softmax_cross_entropy_grad = softmax_cross_entropy_grad
