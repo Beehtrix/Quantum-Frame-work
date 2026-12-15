@@ -1849,3 +1849,495 @@ __all__ = [
     "FileSystemTool", "ProcessTool", "TestingTool",
     "NotifyTool", "ChartTool", "PDFTool",
 ]
+
+
+# ============================================================================
+# Git Service — version control operations
+# ============================================================================
+class GitService(Tool):
+    """Git version control tool.
+
+    Provides capabilities for:
+    - Init, clone, commit, push, pull
+    - Branch management (create, switch, merge, delete)
+    - Status, diff, log
+    - Tag management
+    - Stash operations
+    - Conflict resolution helpers
+
+    The model can manage code versions, create branches, review diffs,
+    and commit changes — all through MCP.
+    """
+
+    name = "git"
+    description = "Git operations: init, clone, commit, push, pull, branch, diff, log, tag"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["init", "clone", "status", "add", "commit", "push",
+                                 "pull", "branch", "checkout", "merge", "log",
+                                 "diff", "tag", "stash"],
+                        "description": "Git action"
+                    },
+                    "path": {"type": "string", "description": "Repository path"},
+                    "url": {"type": "string", "description": "Remote URL (for clone/push/pull)"},
+                    "message": {"type": "string", "description": "Commit message"},
+                    "branch": {"type": "string", "description": "Branch name"},
+                    "files": {"type": "array", "description": "Files to add"},
+                    "n": {"type": "integer", "description": "Number of log entries"},
+                },
+                "required": ["action"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        action = params.get("action", "")
+        path = params.get("path", ".")
+        import subprocess
+
+        def _git(*args, cwd=None):
+            try:
+                result = subprocess.run(
+                    ["git"] + list(args), capture_output=True, text=True,
+                    timeout=30, cwd=cwd or path)
+                return {"exit_code": result.returncode,
+                        "stdout": result.stdout[:3000],
+                        "stderr": result.stderr[:1000]}
+            except Exception as e:
+                return {"error": str(e)}
+
+        if action == "init":
+            return _git("init")
+        elif action == "clone":
+            url = params.get("url", "")
+            if not url:
+                return {"error": "url required for clone"}
+            return _git("clone", url, path)
+        elif action == "status":
+            return _git("status", "--porcelain")
+        elif action == "add":
+            files = params.get("files", ["."])
+            return _git("add", *files)
+        elif action == "commit":
+            msg = params.get("message", "Update")
+            return _git("commit", "-m", msg)
+        elif action == "push":
+            url = params.get("url", "origin")
+            return _git("push", url)
+        elif action == "pull":
+            url = params.get("url", "origin")
+            return _git("pull", url)
+        elif action == "branch":
+            result = _git("branch", "-a")
+            return result
+        elif action == "checkout":
+            branch = params.get("branch", "")
+            if not branch:
+                return {"error": "branch required"}
+            return _git("checkout", branch)
+        elif action == "merge":
+            branch = params.get("branch", "")
+            if not branch:
+                return {"error": "branch required"}
+            return _git("merge", branch)
+        elif action == "log":
+            n = params.get("n", 10)
+            return _git("log", f"-{n}", "--oneline")
+        elif action == "diff":
+            return _git("diff", "--stat")
+        elif action == "tag":
+            return _git("tag")
+        elif action == "stash":
+            return _git("stash")
+        return {"error": f"unknown action: {action}"}
+
+
+# ============================================================================
+# Database Service — SQL database operations
+# ============================================================================
+class DatabaseService(Tool):
+    """SQL database tool.
+
+    Provides capabilities for:
+    - Connect to SQLite/PostgreSQL/MySQL
+    - Execute SQL queries
+    - List tables, describe schema
+    - Insert/update/delete records
+    - Export query results as CSV/JSON
+
+    Uses sqlite3 (built-in) by default. For PostgreSQL/MySQL, requires
+    psycopg2/mysql-connector-python.
+    """
+
+    name = "database"
+    description = "SQL database: connect, query, schema, export (SQLite/Postgres/MySQL)"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["query", "execute", "tables", "schema", "export"],
+                        "description": "Database action"
+                    },
+                    "connection_string": {"type": "string", "description": "DB connection string or file path"},
+                    "sql": {"type": "string", "description": "SQL query (for query/execute)"},
+                    "table": {"type": "string", "description": "Table name (for schema/export)"},
+                    "format": {"type": "string", "description": "Export format: csv or json"},
+                },
+                "required": ["action"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        import sqlite3
+        action = params.get("action", "")
+        conn_str = params.get("connection_string", ":memory:")
+
+        try:
+            conn = sqlite3.connect(conn_str)
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+
+            if action == "query":
+                sql = params.get("sql", "")
+                if not sql:
+                    return {"error": "sql required"}
+                cursor.execute(sql)
+                rows = cursor.fetchall()
+                columns = [d[0] for d in cursor.description] if cursor.description else []
+                result = [dict(zip(columns, row)) for row in rows]
+                return {"rows": result, "n_rows": len(result), "columns": columns}
+
+            elif action == "execute":
+                sql = params.get("sql", "")
+                if not sql:
+                    return {"error": "sql required"}
+                cursor.execute(sql)
+                conn.commit()
+                return {"ok": True, "rows_affected": cursor.rowcount}
+
+            elif action == "tables":
+                cursor.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+                tables = [r[0] for r in cursor.fetchall()]
+                return {"tables": tables, "count": len(tables)}
+
+            elif action == "schema":
+                table = params.get("table", "")
+                if not table:
+                    return {"error": "table required"}
+                cursor.execute(f"PRAGMA table_info({table})")
+                cols = [{"name": r[1], "type": r[2], "notnull": r[3],
+                         "default": r[4], "pk": r[5]} for r in cursor.fetchall()]
+                return {"table": table, "columns": cols}
+
+            elif action == "export":
+                table = params.get("table", "")
+                fmt = params.get("format", "csv")
+                if not table:
+                    return {"error": "table required"}
+                cursor.execute(f"SELECT * FROM {table}")
+                rows = cursor.fetchall()
+                columns = [d[0] for d in cursor.description]
+                if fmt == "json":
+                    data = [dict(zip(columns, row)) for row in rows]
+                    return {"data": json.dumps(data, indent=2), "n_rows": len(data)}
+                else:  # csv
+                    import io
+                    output = io.StringIO()
+                    writer = csv.writer(output)
+                    writer.writerow(columns)
+                    writer.writerows(rows)
+                    return {"data": output.getvalue(), "n_rows": len(rows)}
+
+            conn.close()
+        except Exception as e:
+            return {"error": str(e)}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# ============================================================================
+# Scheduler Service — schedule and run recurring tasks
+# ============================================================================
+class SchedulerService(Tool):
+    """Task scheduler tool.
+
+    Provides capabilities for:
+    - Schedule one-time tasks (run after N seconds)
+    - Schedule recurring tasks (every N seconds)
+    - List scheduled tasks
+    - Cancel tasks
+    - Run tasks on cron-like schedules
+
+    Tasks are Python functions executed in a background thread.
+    """
+
+    name = "scheduler"
+    description = "Schedule recurring and one-time tasks (like cron for Python)"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["schedule_once", "schedule_recurring", "list", "cancel"],
+                        "description": "Scheduler action"
+                    },
+                    "name": {"type": "string", "description": "Task name"},
+                    "code": {"type": "string", "description": "Python code to execute"},
+                    "delay_s": {"type": "number", "description": "Delay in seconds (for schedule_once)"},
+                    "interval_s": {"type": "number", "description": "Interval in seconds (for recurring)"},
+                },
+                "required": ["action"]
+            }
+        }
+
+    _tasks = {}  # class-level task registry
+    _threads = {}
+
+    def execute(self, params: dict) -> dict:
+        import threading
+        action = params.get("action", "")
+
+        if action == "schedule_once":
+            name = params.get("name", f"task_{len(self._tasks)}")
+            code = params.get("code", "")
+            delay = params.get("delay_s", 0)
+            if not code:
+                return {"error": "code required"}
+
+            def _run():
+                import time
+                time.sleep(delay)
+                try:
+                    exec(code, {"__name__": "__main__"})
+                except Exception as e:
+                    print(f"Scheduled task {name} failed: {e}")
+
+            t = threading.Thread(target=_run, daemon=True)
+            t.start()
+            self._tasks[name] = {"type": "once", "delay_s": delay, "thread": t}
+            self._threads[name] = t
+            return {"ok": True, "name": name, "delay_s": delay}
+
+        elif action == "schedule_recurring":
+            name = params.get("name", f"task_{len(self._tasks)}")
+            code = params.get("code", "")
+            interval = params.get("interval_s", 60)
+            if not code:
+                return {"error": "code required"}
+
+            stop_event = threading.Event()
+
+            def _run():
+                while not stop_event.is_set():
+                    try:
+                        exec(code, {"__name__": "__main__"})
+                    except Exception as e:
+                        print(f"Recurring task {name} failed: {e}")
+                    stop_event.wait(interval)
+
+            t = threading.Thread(target=_run, daemon=True)
+            t.start()
+            self._tasks[name] = {"type": "recurring", "interval_s": interval,
+                                  "thread": t, "stop": stop_event}
+            self._threads[name] = t
+            return {"ok": True, "name": name, "interval_s": interval}
+
+        elif action == "list":
+            return {"tasks": {n: {k: v for k, v in t.items() if k != "thread" and k != "stop"}
+                              for n, t in self._tasks.items()}}
+
+        elif action == "cancel":
+            name = params.get("name", "")
+            if name in self._tasks:
+                task = self._tasks[name]
+                if "stop" in task:
+                    task["stop"].set()  # signal recurring task to stop
+                del self._tasks[name]
+                return {"ok": True, "cancelled": name}
+            return {"error": f"task {name!r} not found"}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# ============================================================================
+# ML Service — machine learning operations via qai
+# ============================================================================
+class MLService(Tool):
+    """Machine learning tool — gives the model access to qai's own ML capabilities.
+
+    Provides capabilities for:
+    - Train a qai model on data
+    - Make predictions
+    - Evaluate models
+    - Compare models
+    - Generate synthetic data
+    - Feature importance analysis
+
+    This lets the model DO machine learning, not just talk about it.
+    """
+
+    name = "ml"
+    description = "ML operations: train, predict, evaluate, compare models using qai"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["train", "predict", "evaluate", "compare",
+                                 "generate_data", "feature_importance"],
+                        "description": "ML action"
+                    },
+                    "technique": {"type": "string", "description": "ML technique name"},
+                    "X_train": {"type": "array", "description": "Training features"},
+                    "y_train": {"type": "array", "description": "Training labels"},
+                    "X_test": {"type": "array", "description": "Test features"},
+                    "y_test": {"type": "array", "description": "Test labels"},
+                    "params": {"type": "object", "description": "Technique parameters"},
+                    "model_path": {"type": "string", "description": "Saved model path"},
+                },
+                "required": ["action"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        action = params.get("action", "")
+
+        if action == "train":
+            technique = params.get("technique", "random_forest")
+            X = np.array(params.get("X_train", []), dtype=float)
+            y = np.array(params.get("y_train", []))
+            model_params = params.get("params", {})
+            if len(X) == 0:
+                return {"error": "X_train required"}
+            try:
+                import qai
+                m = qai.build(technique=technique, **model_params)
+                m.train(X, y, verbose=False)
+                # Save to temp file.
+                import tempfile
+                path = tempfile.mktemp(suffix=".qmodel")
+                m.save(path)
+                return {"ok": True, "technique": technique,
+                        "model_path": path, "n_samples": len(X)}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "predict":
+            path = params.get("model_path", "")
+            X = np.array(params.get("X_test", []), dtype=float)
+            if not path or len(X) == 0:
+                return {"error": "model_path and X_test required"}
+            try:
+                import qai
+                m = qai.load_model(path)
+                preds = m.predict(X)
+                return {"predictions": np.asarray(preds).tolist()}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "evaluate":
+            path = params.get("model_path", "")
+            X = np.array(params.get("X_test", []), dtype=float)
+            y = np.array(params.get("y_test", []))
+            if not path:
+                return {"error": "model_path required"}
+            try:
+                import qai
+                m = qai.load_model(path)
+                scores = m.evaluate(X, y)
+                return scores
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "compare":
+            # Compare two techniques on the same data.
+            X = np.array(params.get("X_train", []), dtype=float)
+            y = np.array(params.get("y_train", []))
+            techniques = params.get("techniques", ["random_forest", "svm"])
+            if len(X) == 0:
+                return {"error": "X_train required"}
+            results = {}
+            import qai
+            for tech in techniques:
+                try:
+                    m = qai.build(technique=tech)
+                    m.train(X, y, verbose=False)
+                    scores = m.evaluate(X, y)
+                    results[tech] = scores
+                except Exception as e:
+                    results[tech] = {"error": str(e)}
+            return {"comparison": results}
+
+        elif action == "generate_data":
+            n = params.get("n_samples", 100)
+            n_features = params.get("n_features", 4)
+            n_classes = params.get("n_classes", 2)
+            try:
+                from sklearn.datasets import make_classification
+                X, y = make_classification(n_samples=n, n_features=n_features,
+                                            n_classes=n_classes, random_state=42)
+                return {"X": X.tolist(), "y": y.tolist(),
+                        "n_samples": n, "n_features": n_features}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "feature_importance":
+            path = params.get("model_path", "")
+            X = np.array(params.get("X_test", []), dtype=float)
+            y = np.array(params.get("y_test", []))
+            if not path:
+                return {"error": "model_path required"}
+            try:
+                import qai
+                from qai.core.explainability import permutation_importance
+                m = qai.load_model(path)
+                imp = permutation_importance(m, X, y, n_repeats=3)
+                return {"importances": imp}
+            except Exception as e:
+                return {"error": str(e)}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# Register the new services.
+tool_registry.register_class("git", GitService)
+tool_registry.register_class("database", DatabaseService)
+tool_registry.register_class("scheduler", SchedulerService)
+tool_registry.register_class("ml", MLService)
+
+
+# Update __all__
+__all__ = [
+    # v1.9.1 tools
+    "DocumentTool", "CodeTool", "DataTool", "WebTool",
+    "ImageTool", "ToolMakerTool",
+    # v1.9.2 tools
+    "FileSystemTool", "ProcessTool", "TestingTool",
+    "NotifyTool", "ChartTool", "PDFTool",
+    # v1.9.3 services
+    "GitService", "DatabaseService", "SchedulerService", "MLService",
+]

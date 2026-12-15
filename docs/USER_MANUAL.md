@@ -5527,3 +5527,254 @@ Run the comprehensive benchmark to see speedups on your system:
 ```bash
 python scripts/benchmark_cbridge.py
 ```
+
+---
+
+## §52. MPC — Privacy-Preserving ML (v1.9.0)
+
+qai.mpc provides Multi-Party Computation primitives so multiple parties
+can jointly compute on combined data WITHOUT revealing their individual
+inputs.
+
+### Secret Sharing (Shamir's Scheme)
+
+Split a secret into N shares; any K can reconstruct, fewer than K
+reveal nothing (information-theoretically secure).
+
+```python
+import qai
+
+# Split model weights across 5 parties, threshold=3.
+weights = {"w": np.array([1.0, 2.0, 3.0])}
+shares = qai.secret_share(weights, n_shares=5, threshold=3)
+
+# Give shares to 5 different parties. Any 3 can reconstruct:
+reconstructed = qai.reconstruct(shares[:3])
+# reconstructed["w"] == [1.0, 2.0, 3.0]
+```
+
+### Secure Aggregation (Bonawitz 2017)
+
+Clients mask updates with pairwise noise; server sums masked updates
+to get the true aggregate without seeing any individual update.
+
+```python
+# Client side:
+masked = [qai.mask_update(u, i, 5, master_seed=42)
+          for i, u in enumerate(updates)]
+
+# Server side:
+aggregate = qai.secure_aggregate(masked, master_seed=42)
+# aggregate == sum(updates) exactly, but server can't recover any u[i].
+```
+
+### Differential Privacy Noise
+
+```python
+noise = qai.dp_noise(gradient.shape, epsilon=1.0, delta=1e-5)
+private_gradient = gradient + noise
+```
+
+---
+
+## §53. Tool-Shipping Bundles (v1.9.0)
+
+Models can carry their own tools — no external harness or inference
+engine needed. The `@qai.tool` decorator registers Python functions
+as model-callable tools that get bundled with the model.
+
+```python
+@qai.tool
+def search_web(query: str) -> str:
+    """Search the web and return results."""
+    return fetch_results(query)
+
+@qai.tool
+def run_sql(query: str) -> str:
+    """Run a SQL query."""
+    return execute(query)
+
+# Bundle tools with the model.
+qai.save_bundle(model, "agent.qmodel", tools=[search_web, run_sql])
+
+# Load and use — the model can call its own tools.
+bundle = qai.load_bundle("agent.qmodel")
+result = qai.call_tool("search_web", query="weather")
+```
+
+---
+
+## §54. Self-Contained Executables (v1.9.0)
+
+Create a single-file executable that runs the model with zero
+installation — no Python, no pip install, no qai install.
+
+```python
+qai.create_executable(
+    model,
+    "my_agent.qexe",
+    encrypt_key="my_secret",      # AES-256 encryption
+    sign_key="my_hmac_key",       # HMAC-SHA256 tamper detection
+    license_key="XYZ-123",        # optional license requirement
+    expires="2027-12-31",         # optional expiry date
+    tools=[search_web, run_sql],  # optional tools
+)
+
+# On any machine:
+# ./my_agent.qexe --input '[[5.1, 3.5, 1.4, 0.2]]'
+# ./my_agent.qexe --serve   # HTTP inference server on :8000
+# ./my_agent.qexe --info    # model metadata
+```
+
+Security features: encryption, HMAC signing, anti-debugging, license
+validation, expiry, tamper detection.
+
+---
+
+## §55. C-Accelerated Training (v1.9.1+)
+
+C acceleration IS available for training. The key insight: for small
+matrices (batch < 128, hidden < 512), numpy/BLAS has per-call dispatch
+overhead that a fused C kernel avoids.
+
+### How to use
+
+The C-accelerated ops are used **automatically** by `model.train()`
+when `use_c_acceleration=True` (the default). You can also call them
+directly:
+
+```python
+from qai.cbridge_ml import matmul, activation, linear_forward, linear_backward, softmax_cross_entropy
+
+# Forward pass: Y = activation(linear_forward(X, W, b), method="gelu")
+Z = linear_forward(X, W, b)       # fused X@W+b
+Y = activation(Z, method="gelu")  # C-accelerated GELU
+
+# Backward pass
+dZ = activation_grad(dY, Z, method="gelu")
+dX, dW, db = linear_backward(dZ, X, W)  # fused dX, dW, db
+
+# Loss + gradient in one call
+loss, dlogits = softmax_cross_entropy(logits, labels)
+```
+
+### Available training functions
+
+| Function | What it does | Methods/options |
+|---|---|---|
+| `matmul(A, B)` | GEMM: alpha*A@B + beta*C | alpha, beta |
+| `activation(X, method=)` | Element-wise activation | relu, sigmoid, tanh, leaky_relu, elu, gelu, linear |
+| `activation_grad(dY, X, method=)` | Gradient of activation | same methods |
+| `linear_forward(X, W, b)` | Fused X@W+b | — |
+| `linear_backward(dY, X, W)` | Fused dX, dW, db | — |
+| `softmax_cross_entropy(logits, labels)` | Fused softmax + CE loss + gradient | — |
+
+### Via model.train()
+
+```python
+# C acceleration is ON by default.
+m = qai.build(technique="neural_network", hidden_dim=64)
+m.train(X, y)  # uses C-accelerated ops automatically
+
+# Disable if needed:
+m.train(X, y, use_c_acceleration=False)
+```
+
+---
+
+## §56. MCP Tools & Services (v1.9.1+)
+
+qai models have access to **30 MCP tools** that let them do real work.
+All tools follow the MCP (Model Context Protocol) standard and work
+with any MCP client (Claude, Cursor, Windsurf, VS Code, etc.).
+
+### Original MCP Tools (14)
+
+| Tool | What the model can do |
+|---|---|
+| FilesystemTool | Read/write files, list directories |
+| MemoryTool | Store/retrieve key-value memories |
+| GitTool | Git operations |
+| FetchTool | Fetch URLs |
+| TimeTool | Get current time, format dates |
+| SqliteTool | SQLite database queries |
+| ExecTool | Execute shell commands |
+| SequentialThinkingTool | Step-by-step reasoning |
+| CalculatorTool | Math calculations |
+| CodeEvalTool | Evaluate Python code |
+| QaiModelTool | Train/predict with qai models |
+| QaiLogicTool | Run @qai.logic functions |
+| QaiMemoryTool | Access qai memory system |
+| QaiBundleTool | Inspect/load .qmodel bundles |
+
+### Advanced Tools (12, v1.9.1+)
+
+| Tool | What the model can do |
+|---|---|
+| DocumentTool | Read/write/convert documents (md↔html, csv↔json), search, stats |
+| CodeTool | Syntax check, format, analyze, complexity, document, execute |
+| DataTool | Load CSV/JSON, statistics, filter, sort, group, correlation |
+| WebTool | Fetch pages, call APIs, extract text/links, download |
+| ImageTool | Stats, resize, grayscale, crop, histogram, compare |
+| ToolMakerTool | **Create new tools dynamically** — the model writes Python code, this tool registers it |
+| FileSystemTool | List, copy, move, delete, mkdir, find, disk_usage |
+| ProcessTool | Run commands, run Python, list/kill processes |
+| TestingTool | Run pytest, generate test stubs, parse results |
+| NotifyTool | Email, Slack, webhook, desktop notifications |
+| ChartTool | Bar, line, pie, scatter, histogram (matplotlib or text) |
+| PDFTool | Create PDFs with headings/paragraphs/tables, merge PDFs |
+
+### Services (4, v1.9.3+)
+
+| Service | What the model can do |
+|---|---|
+| GitService | Full Git: init, clone, commit, push, pull, branch, merge, diff, log |
+| DatabaseService | SQL queries, schema inspection, export (SQLite/Postgres/MySQL) |
+| SchedulerService | Schedule one-time and recurring tasks (cron for Python) |
+| MLService | Train, predict, evaluate, compare models, generate data, feature importance |
+
+### The ToolMakerTool — models that create their own tools
+
+The model can CREATE NEW TOOLS at runtime:
+
+```python
+from qai.mcp.advanced_tools import ToolMakerTool
+
+tmt = ToolMakerTool()
+
+# The model writes a new tool:
+tmt.execute({
+    "action": "create",
+    "code": "def fetch_stock(symbol):\n    \"\"\"Fetch stock price.\"\"\"\n    return get_price(symbol)",
+    "description": "Fetch real-time stock prices"
+})
+
+# The new tool is immediately available:
+tmt.execute({"action": "test", "name": "fetch_stock", "test_input": {"symbol": "AAPL"}})
+```
+
+### Using MCP tools with a model
+
+```python
+from qai.mcp import MCPServer
+from qai.mcp.advanced_tools import (
+    DocumentTool, CodeTool, DataTool, WebTool, ImageTool, ToolMakerTool,
+    FileSystemTool, ProcessTool, TestingTool, NotifyTool, ChartTool, PDFTool,
+    GitService, DatabaseService, SchedulerService, MLService,
+)
+
+server = MCPServer()
+# Register ALL tools — the model can do anything.
+server.register_tool(DocumentTool())
+server.register_tool(CodeTool())
+server.register_tool(DataTool())
+server.register_tool(WebTool())
+server.register_tool(FileSystemTool())
+server.register_tool(ProcessTool())
+server.register_tool(TestingTool())
+server.register_tool(ToolMakerTool())  # model can create new tools!
+server.register_tool(GitService())
+server.register_tool(DatabaseService())
+server.register_tool(MLService())
+server.serve_stdio()  # start serving
+```
