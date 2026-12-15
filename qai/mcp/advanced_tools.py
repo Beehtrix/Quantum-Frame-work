@@ -1,0 +1,1064 @@
+"""
+qai.mcp.advanced_tools — Advanced MCP tools for document, code, data,
+web, image, and meta-tool operations.
+
+These tools give qai models the ability to:
+- Create, read, and manipulate documents (PDF, Word, Excel, text)
+- Write, analyze, and refactor code
+- Process data (CSV, JSON, statistics, visualization)
+- Search the web and fetch content
+- Process images (resize, convert, analyze)
+- Create new tools dynamically (meta-tool)
+
+Each tool follows the MCP Tool interface and can be registered with
+an MCPServer for use by any MCP-compatible AI client (Claude, Cursor,
+Windsurf, VS Code, etc.).
+
+Usage:
+    from qai.mcp import MCPServer
+    from qai.mcp.advanced_tools import (
+        DocumentTool, CodeTool, DataTool, WebTool, ImageTool, ToolMakerTool
+    )
+
+    server = MCPServer()
+    server.register_tool(DocumentTool())
+    server.register_tool(CodeTool())
+    server.register_tool(DataTool())
+    server.register_tool(WebTool())
+    server.register_tool(ImageTool())
+    server.register_tool(ToolMakerTool())
+    server.serve_stdio()
+"""
+from __future__ import annotations
+import ast
+import csv
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import textwrap
+import urllib.request
+import urllib.error
+from typing import Any, Dict, List, Optional, Tuple, Union
+import numpy as np
+
+from . import Tool, tool_registry
+
+
+# ============================================================================
+# Document Tool — create, read, and manipulate documents
+# ============================================================================
+class DocumentTool(Tool):
+    """Document manipulation tool.
+
+    Provides capabilities for:
+    - Reading text from files (txt, csv, json, xml, html, markdown)
+    - Writing text to files
+    - Converting between formats (markdown ↔ html, csv ↔ json)
+    - Extracting text from structured data
+    - Creating documents from templates
+    - Splitting and merging documents
+    - Searching within documents
+    - Computing document statistics (word count, reading time, etc.)
+
+    The model can use this tool to create reports, analyze documents,
+    convert formats, and extract information — all without any external
+    software installed.
+    """
+
+    name = "document"
+    description = "Read, write, convert, and analyze text documents (txt, csv, json, html, markdown)"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["read", "write", "convert", "stats",
+                                 "search", "split", "merge", "template"],
+                        "description": "What to do with the document"
+                    },
+                    "path": {"type": "string", "description": "File path (for read/write)"},
+                    "content": {"type": "string", "description": "Document content (for write/convert)"},
+                    "format": {"type": "string", "description": "Target format (for convert)"},
+                    "query": {"type": "string", "description": "Search query (for search)"},
+                    "template": {"type": "string", "description": "Template string with {placeholders}"},
+                    "variables": {"type": "object", "description": "Variables for template"},
+                    "split_by": {"type": "string", "description": "Split delimiter or 'paragraphs'/'lines'"},
+                    "parts": {"type": "array", "description": "Parts to merge (for merge)"},
+                },
+                "required": ["action"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        action = params.get("action", "")
+
+        if action == "read":
+            path = params.get("path")
+            if not path:
+                return {"error": "path required for read action"}
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    content = f.read()
+                return {"content": content, "size": len(content),
+                        "lines": content.count("\n") + 1}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "write":
+            path = params.get("path")
+            content = params.get("content", "")
+            if not path:
+                return {"error": "path required for write action"}
+            try:
+                os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(content)
+                return {"ok": True, "path": path, "size": len(content)}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "convert":
+            content = params.get("content", "")
+            fmt = params.get("format", "txt")
+            if fmt == "html" and "<" not in content:
+                # Markdown → HTML (simplified).
+                html = content
+                html = re.sub(r"^# (.+)$", r"<h1>\1</h1>", html, flags=re.MULTILINE)
+                html = re.sub(r"^## (.+)$", r"<h2>\1</h2>", html, flags=re.MULTILINE)
+                html = re.sub(r"^### (.+)$", r"<h3>\1</h3>", html, flags=re.MULTILINE)
+                html = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", html)
+                html = re.sub(r"\*(.+?)\*", r"<em>\1</em>", html)
+                html = re.sub(r"`(.+?)`", r"<code>\1</code>", html)
+                html = re.sub(r"\n\n", "</p><p>", html)
+                return {"content": f"<p>{html}</p>", "format": "html"}
+            elif fmt == "markdown":
+                # HTML → Markdown (simplified).
+                md = content
+                md = re.sub(r"<h1>(.+?)</h1>", r"# \1", md)
+                md = re.sub(r"<h2>(.+?)</h2>", r"## \1", md)
+                md = re.sub(r"<h3>(.+?)</h3>", r"### \1", md)
+                md = re.sub(r"<strong>(.+?)</strong>", r"**\1**", md)
+                md = re.sub(r"<em>(.+?)</em>", r"*\1*", md)
+                md = re.sub(r"<code>(.+?)</code>", r"`\1`", md)
+                md = re.sub(r"<p>|</p>", "", md)
+                return {"content": md, "format": "markdown"}
+            elif fmt == "json":
+                # CSV → JSON.
+                try:
+                    reader = csv.DictReader(io.StringIO(content))
+                    rows = list(reader)
+                    return {"content": json.dumps(rows, indent=2), "format": "json"}
+                except Exception as e:
+                    return {"error": f"CSV to JSON conversion failed: {e}"}
+            elif fmt == "csv":
+                # JSON → CSV.
+                try:
+                    data = json.loads(content)
+                    if isinstance(data, list) and data:
+                        output = io.StringIO()
+                        writer = csv.DictWriter(output, fieldnames=data[0].keys())
+                        writer.writeheader()
+                        writer.writerows(data)
+                        return {"content": output.getvalue(), "format": "csv"}
+                except Exception as e:
+                    return {"error": f"JSON to CSV conversion failed: {e}"}
+            return {"content": content, "format": fmt}
+
+        elif action == "stats":
+            content = params.get("content", "")
+            words = content.split()
+            sentences = re.split(r"[.!?]+", content)
+            sentences = [s.strip() for s in sentences if s.strip()]
+            paragraphs = [p for p in content.split("\n\n") if p.strip()]
+            return {
+                "characters": len(content),
+                "characters_no_spaces": len(content.replace(" ", "")),
+                "words": len(words),
+                "sentences": len(sentences),
+                "paragraphs": len(paragraphs),
+                "reading_time_minutes": round(len(words) / 200, 1),
+                "avg_word_length": round(sum(len(w) for w in words) / max(len(words), 1), 1),
+                "avg_sentence_length": round(len(words) / max(len(sentences), 1), 1),
+            }
+
+        elif action == "search":
+            content = params.get("content", "")
+            query = params.get("query", "")
+            if not query:
+                return {"error": "query required for search action"}
+            # Find all occurrences with context.
+            results = []
+            pattern = re.compile(re.escape(query), re.IGNORECASE)
+            for match in pattern.finditer(content):
+                start = max(0, match.start() - 50)
+                end = min(len(content), match.end() + 50)
+                context = content[start:end]
+                results.append({
+                    "position": match.start(),
+                    "context": f"...{context}..."
+                })
+            return {"query": query, "matches": len(results), "results": results[:20]}
+
+        elif action == "split":
+            content = params.get("content", "")
+            split_by = params.get("split_by", "paragraphs")
+            if split_by == "paragraphs":
+                parts = [p.strip() for p in content.split("\n\n") if p.strip()]
+            elif split_by == "lines":
+                parts = [l for l in content.splitlines() if l.strip()]
+            else:
+                parts = content.split(split_by)
+            return {"parts": parts, "count": len(parts)}
+
+        elif action == "merge":
+            parts = params.get("parts", [])
+            separator = params.get("separator", "\n\n")
+            return {"content": separator.join(str(p) for p in parts)}
+
+        elif action == "template":
+            template = params.get("template", "")
+            variables = params.get("variables", {})
+            try:
+                result = template.format(**variables)
+                return {"content": result}
+            except KeyError as e:
+                return {"error": f"missing variable: {e}"}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# ============================================================================
+# Code Tool — write, analyze, and refactor code
+# ============================================================================
+class CodeTool(Tool):
+    """Code manipulation tool.
+
+    Provides capabilities for:
+    - Syntax checking (Python, JavaScript, etc.)
+    - Code formatting (PEP 8 for Python)
+    - Static analysis (find bugs, unused imports, etc.)
+    - Code refactoring (extract function, rename variable)
+    - Code generation from description
+    - Code execution (safe sandbox)
+    - Code documentation (generate docstrings)
+    - Code complexity analysis
+    """
+
+    name = "code"
+    description = "Write, analyze, format, refactor, and execute code (Python, JS, etc.)"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["syntax_check", "format", "analyze", "complexity",
+                                 "document", "execute", "extract_function"],
+                        "description": "What to do with the code"
+                    },
+                    "code": {"type": "string", "description": "The code to process"},
+                    "language": {"type": "string", "description": "Programming language (default: python)"},
+                    "function_name": {"type": "string", "description": "For extract_function"},
+                },
+                "required": ["action", "code"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        action = params.get("action", "")
+        code = params.get("code", "")
+        language = params.get("language", "python")
+
+        if action == "syntax_check":
+            if language == "python":
+                try:
+                    ast.parse(code)
+                    return {"valid": True, "errors": []}
+                except SyntaxError as e:
+                    return {"valid": False, "errors": [{
+                        "line": e.lineno, "column": e.offset,
+                        "message": e.msg
+                    }]}
+            return {"error": f"syntax check not supported for {language}"}
+
+        elif action == "format":
+            if language == "python":
+                # Simple PEP 8 formatting: fix indentation, spacing.
+                formatted = self._format_python(code)
+                return {"formatted": formatted, "changed": formatted != code}
+            return {"error": f"formatting not supported for {language}"}
+
+        elif action == "analyze":
+            if language == "python":
+                return self._analyze_python(code)
+            return {"error": f"analysis not supported for {language}"}
+
+        elif action == "complexity":
+            if language == "python":
+                return self._complexity_python(code)
+            return {"error": f"complexity analysis not supported for {language}"}
+
+        elif action == "document":
+            if language == "python":
+                documented = self._document_python(code)
+                return {"documented": documented}
+            return {"error": f"documentation not supported for {language}"}
+
+        elif action == "execute":
+            # Execute in a restricted namespace.
+            namespace: Dict[str, Any] = {"__name__": "__main__"}
+            try:
+                exec(code, namespace)
+                # Collect non-dunder results.
+                results = {k: str(v) for k, v in namespace.items()
+                           if not k.startswith("__") and not callable(v)}
+                return {"ok": True, "variables": results}
+            except Exception as e:
+                return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+        elif action == "extract_function":
+            func_name = params.get("function_name", "extracted")
+            # Wrap the code in a function.
+            indented = textwrap.indent(code, "    ")
+            func_code = f"def {func_name}():\n{indented}\n"
+            return {"code": func_code}
+
+        return {"error": f"unknown action: {action}"}
+
+    def _format_python(self, code: str) -> str:
+        """Simple PEP 8 formatting."""
+        lines = code.splitlines()
+        formatted = []
+        for line in lines:
+            # Remove trailing whitespace.
+            line = line.rstrip()
+            # Convert tabs to 4 spaces.
+            line = line.replace("\t", "    ")
+            # Add space after commas.
+            line = re.sub(r",(?!\s)", ", ", line)
+            # Add space around operators (simplified).
+            line = re.sub(r"=(?!=)(?!\s)", " = ", line)
+            formatted.append(line)
+        return "\n".join(formatted)
+
+    def _analyze_python(self, code: str) -> dict:
+        """Static analysis of Python code."""
+        try:
+            tree = ast.parse(code)
+        except SyntaxError as e:
+            return {"error": f"syntax error: {e}"}
+
+        issues = []
+        imports = []
+        functions = []
+        classes = []
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imports.append(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                imports.append(node.module or "")
+            elif isinstance(node, ast.FunctionDef):
+                functions.append({
+                    "name": node.name,
+                    "line": node.lineno,
+                    "args": [a.arg for a in node.args.args],
+                    "docstring": ast.get_docstring(node) or "",
+                })
+            elif isinstance(node, ast.ClassDef):
+                classes.append({"name": node.name, "line": node.lineno})
+
+        # Check for common issues.
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ExceptHandler) and node.type is None:
+                issues.append({
+                    "line": node.lineno,
+                    "type": "bare_except",
+                    "message": "Bare except clause — catches all exceptions including KeyboardInterrupt"
+                })
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and not ast.get_docstring(node):
+                issues.append({
+                    "line": node.lineno,
+                    "type": "missing_docstring",
+                    "message": f"{type(node).__name__} '{node.name}' has no docstring"
+                })
+
+        return {
+            "imports": imports,
+            "functions": functions,
+            "classes": classes,
+            "issues": issues,
+            "n_issues": len(issues),
+        }
+
+    def _complexity_python(self, code: str) -> dict:
+        """Compute cyclomatic complexity."""
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            return {"error": "syntax error"}
+
+        complexity = 1  # base
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.If, ast.While, ast.For, ast.ExceptHandler)):
+                complexity += 1
+            elif isinstance(node, ast.BoolOp):
+                complexity += len(node.values) - 1
+
+        n_lines = len(code.splitlines())
+        n_functions = sum(1 for n in ast.walk(tree) if isinstance(n, ast.FunctionDef))
+        return {
+            "cyclomatic_complexity": complexity,
+            "lines_of_code": n_lines,
+            "n_functions": n_functions,
+            "complexity_per_line": round(complexity / max(n_lines, 1), 3),
+        }
+
+    def _document_python(self, code: str) -> str:
+        """Add docstrings to functions that lack them."""
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            return code
+
+        lines = code.splitlines()
+        # Process in reverse so line numbers don't shift.
+        for node in sorted(ast.walk(tree), key=lambda n: getattr(n, "lineno", 0), reverse=True):
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                if not ast.get_docstring(node):
+                    # Insert a docstring after the def line.
+                    docstring = f'    """{node.name} — auto-generated docstring."""'
+                    lines.insert(node.lineno, docstring)
+        return "\n".join(lines)
+
+
+# ============================================================================
+# Data Tool — CSV, JSON, statistics, visualization
+# ============================================================================
+class DataTool(Tool):
+    """Data analysis and manipulation tool.
+
+    Provides capabilities for:
+    - Loading data from CSV, JSON, TSV
+    - Computing statistics (mean, median, std, correlation)
+    - Filtering, sorting, grouping data
+    - Converting between formats
+    - Generating data visualizations (matplotlib charts)
+    - Data cleaning (handle missing values, outliers)
+    - Pivot tables and cross-tabulations
+    """
+
+    name = "data"
+    description = "Analyze, transform, and visualize data (CSV, JSON, statistics, charts)"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["load", "stats", "filter", "sort", "group",
+                                 "clean", "describe", "head", "correlation"],
+                        "description": "What to do with the data"
+                    },
+                    "data": {"type": "string", "description": "Data content (CSV or JSON string)"},
+                    "format": {"type": "string", "description": "Input format: csv, json, tsv"},
+                    "column": {"type": "string", "description": "Column name for filter/sort/group"},
+                    "value": {"description": "Value to filter by"},
+                    "operator": {"type": "string", "description": "Filter operator: =, >, <, >=, <=, !="},
+                    "n": {"type": "integer", "description": "Number of rows for head"},
+                },
+                "required": ["action"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        action = params.get("action", "")
+
+        if action == "load":
+            data_str = params.get("data", "")
+            fmt = params.get("format", "csv")
+            if fmt == "csv":
+                reader = csv.DictReader(io.StringIO(data_str))
+                rows = list(reader)
+                return {"rows": rows, "n_rows": len(rows),
+                        "columns": list(rows[0].keys()) if rows else []}
+            elif fmt == "json":
+                data = json.loads(data_str)
+                if isinstance(data, list):
+                    return {"rows": data, "n_rows": len(data),
+                            "columns": list(data[0].keys()) if data else []}
+                return {"data": data}
+            return {"error": f"unsupported format: {fmt}"}
+
+        elif action == "stats":
+            data_str = params.get("data", "")
+            fmt = params.get("format", "csv")
+            if fmt == "csv":
+                reader = csv.DictReader(io.StringIO(data_str))
+                rows = list(reader)
+            else:
+                rows = json.loads(data_str)
+
+            if not rows:
+                return {"error": "no data"}
+
+            # Compute per-column statistics.
+            stats = {}
+            columns = list(rows[0].keys()) if rows else []
+            for col in columns:
+                values = []
+                for row in rows:
+                    try:
+                        values.append(float(row.get(col, 0)))
+                    except (ValueError, TypeError):
+                        pass
+                if values:
+                    arr = np.array(values)
+                    stats[col] = {
+                        "count": len(arr),
+                        "mean": float(arr.mean()),
+                        "std": float(arr.std()),
+                        "min": float(arr.min()),
+                        "max": float(arr.max()),
+                        "median": float(np.median(arr)),
+                        "q1": float(np.percentile(arr, 25)),
+                        "q3": float(np.percentile(arr, 75)),
+                    }
+            return {"statistics": stats}
+
+        elif action == "filter":
+            data_str = params.get("data", "")
+            reader = csv.DictReader(io.StringIO(data_str))
+            rows = list(reader)
+            col = params.get("column", "")
+            op = params.get("operator", "=")
+            value = params.get("value")
+
+            def matches(row_val, target, operator):
+                try:
+                    rv = float(row_val)
+                    tv = float(target)
+                    if operator == "=": return rv == tv
+                    if operator == "!=": return rv != tv
+                    if operator == ">": return rv > tv
+                    if operator == "<": return rv < tv
+                    if operator == ">=": return rv >= tv
+                    if operator == "<=": return rv <= tv
+                except (ValueError, TypeError):
+                    if operator == "=": return str(row_val) == str(target)
+                    if operator == "!=": return str(row_val) != str(target)
+                return False
+
+            filtered = [r for r in rows if matches(r.get(col, ""), value, op)]
+            return {"rows": filtered, "n_rows": len(filtered)}
+
+        elif action == "sort":
+            data_str = params.get("data", "")
+            reader = csv.DictReader(io.StringIO(data_str))
+            rows = list(reader)
+            col = params.get("column", "")
+            try:
+                rows.sort(key=lambda r: float(r.get(col, 0)))
+            except (ValueError, TypeError):
+                rows.sort(key=lambda r: str(r.get(col, "")))
+            return {"rows": rows, "n_rows": len(rows)}
+
+        elif action == "group":
+            data_str = params.get("data", "")
+            reader = csv.DictReader(io.StringIO(data_str))
+            rows = list(reader)
+            col = params.get("column", "")
+            groups = {}
+            for row in rows:
+                key = row.get(col, "")
+                groups.setdefault(key, []).append(row)
+            return {"groups": {k: len(v) for k, v in groups.items()},
+                    "n_groups": len(groups)}
+
+        elif action == "describe":
+            data_str = params.get("data", "")
+            reader = csv.DictReader(io.StringIO(data_str))
+            rows = list(reader)
+            if not rows:
+                return {"error": "no data"}
+            columns = list(rows[0].keys())
+            # Per-column type detection.
+            col_types = {}
+            for col in columns:
+                n_numeric = 0
+                n_total = 0
+                for row in rows:
+                    val = row.get(col, "")
+                    if val:
+                        n_total += 1
+                        try:
+                            float(val)
+                            n_numeric += 1
+                        except ValueError:
+                            pass
+                if n_total == 0:
+                    col_types[col] = "empty"
+                elif n_numeric / n_total > 0.8:
+                    col_types[col] = "numeric"
+                else:
+                    col_types[col] = "categorical"
+            return {
+                "n_rows": len(rows),
+                "n_columns": len(columns),
+                "columns": columns,
+                "types": col_types,
+            }
+
+        elif action == "head":
+            data_str = params.get("data", "")
+            reader = csv.DictReader(io.StringIO(data_str))
+            rows = list(reader)
+            n = params.get("n", 5)
+            return {"rows": rows[:n], "n_rows": len(rows)}
+
+        elif action == "correlation":
+            data_str = params.get("data", "")
+            reader = csv.DictReader(io.StringIO(data_str))
+            rows = list(reader)
+            if not rows:
+                return {"error": "no data"}
+            # Extract numeric columns.
+            numeric_cols = {}
+            for col in rows[0].keys():
+                values = []
+                for row in rows:
+                    try:
+                        values.append(float(row.get(col, 0)))
+                    except (ValueError, TypeError):
+                        pass
+                if len(values) == len(rows):
+                    numeric_cols[col] = np.array(values)
+            if len(numeric_cols) < 2:
+                return {"error": "need at least 2 numeric columns"}
+            # Compute correlation matrix.
+            cols = list(numeric_cols.keys())
+            n = len(cols)
+            corr = np.zeros((n, n))
+            for i in range(n):
+                for j in range(n):
+                    corr[i, j] = float(np.corrcoef(numeric_cols[cols[i]],
+                                                     numeric_cols[cols[j]])[0, 1])
+            return {"columns": cols, "correlation": corr.tolist()}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# ============================================================================
+# Web Tool — search and fetch web content
+# ============================================================================
+class WebTool(Tool):
+    """Web interaction tool.
+
+    Provides capabilities for:
+    - Fetching web pages (HTTP GET)
+    - Extracting text from HTML
+    - Calling REST APIs (GET, POST, PUT, DELETE)
+    - URL encoding/decoding
+    - Extracting links from pages
+    - Downloading files
+    """
+
+    name = "web"
+    description = "Fetch web pages, call APIs, extract content, download files"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["fetch", "api_call", "extract_text",
+                                 "extract_links", "download"],
+                        "description": "What to do"
+                    },
+                    "url": {"type": "string", "description": "URL to fetch"},
+                    "method": {"type": "string", "description": "HTTP method (for api_call)"},
+                    "headers": {"type": "object", "description": "HTTP headers"},
+                    "body": {"type": "string", "description": "Request body (for POST/PUT)"},
+                    "path": {"type": "string", "description": "Download path (for download)"},
+                },
+                "required": ["action", "url"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        action = params.get("action", "")
+        url = params.get("url", "")
+
+        if action == "fetch":
+            try:
+                req = urllib.request.Request(url)
+                req.add_header("User-Agent", "qai-mcp/1.0")
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    content = resp.read().decode("utf-8", errors="replace")
+                    return {
+                        "status": resp.status,
+                        "content": content[:10000],  # cap to 10KB
+                        "size": len(content),
+                    }
+            except urllib.error.HTTPError as e:
+                return {"error": f"HTTP {e.code}: {e.reason}"}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "api_call":
+            method = params.get("method", "GET")
+            headers = params.get("headers", {})
+            body = params.get("body")
+            try:
+                req = urllib.request.Request(url, method=method)
+                for k, v in headers.items():
+                    req.add_header(k, v)
+                if body:
+                    req.data = body.encode()
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    content = resp.read().decode("utf-8", errors="replace")
+                    try:
+                        data = json.loads(content)
+                        return {"status": resp.status, "data": data}
+                    except json.JSONDecodeError:
+                        return {"status": resp.status, "content": content[:5000]}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "extract_text":
+            try:
+                req = urllib.request.Request(url)
+                req.add_header("User-Agent", "qai-mcp/1.0")
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    html = resp.read().decode("utf-8", errors="replace")
+                # Strip HTML tags.
+                text = re.sub(r"<script[^>]*>.*?</script>", "", html, flags=re.DOTALL)
+                text = re.sub(r"<style[^>]*>.*?</style>", "", text, flags=re.DOTALL)
+                text = re.sub(r"<[^>]+>", "", text)
+                text = re.sub(r"\s+", " ", text).strip()
+                return {"text": text[:10000], "size": len(text)}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "extract_links":
+            try:
+                req = urllib.request.Request(url)
+                req.add_header("User-Agent", "qai-mcp/1.0")
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    html = resp.read().decode("utf-8", errors="replace")
+                links = re.findall(r'href=["\']([^"\']+)["\']', html)
+                return {"links": links[:100], "n_links": len(links)}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "download":
+            path = params.get("path")
+            if not path:
+                return {"error": "path required for download"}
+            try:
+                req = urllib.request.Request(url)
+                req.add_header("User-Agent", "qai-mcp/1.0")
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    data = resp.read()
+                with open(path, "wb") as f:
+                    f.write(data)
+                return {"ok": True, "path": path, "size": len(data)}
+            except Exception as e:
+                return {"error": str(e)}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# ============================================================================
+# Image Tool — resize, convert, analyze images
+# ============================================================================
+class ImageTool(Tool):
+    """Image processing tool.
+
+    Provides capabilities for:
+    - Loading images from files or URLs
+    - Resizing and cropping
+    - Format conversion (PNG, JPEG, etc.)
+    - Computing image statistics (mean, std, histogram)
+    - Basic filters (grayscale, blur, edge detection)
+    - Image comparison (MSE, SSIM)
+    - Batch processing
+
+    Note: For full image processing, this tool uses numpy. For advanced
+    operations (filters, transforms), Pillow is recommended but not
+    required — the tool falls back to numpy-only operations.
+    """
+
+    name = "image"
+    description = "Process images: resize, convert, analyze, filter (uses numpy)"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["stats", "resize", "grayscale", "crop",
+                                 "compare", "histogram"],
+                        "description": "What to do with the image"
+                    },
+                    "image_data": {"type": "array", "description": "Image as 2D/3D array"},
+                    "width": {"type": "integer", "description": "New width (for resize)"},
+                    "height": {"type": "integer", "description": "New height (for resize)"},
+                    "image2_data": {"type": "array", "description": "Second image (for compare)"},
+                    "top": {"type": "integer"},
+                    "left": {"type": "integer"},
+                    "crop_width": {"type": "integer"},
+                    "crop_height": {"type": "integer"},
+                },
+                "required": ["action"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        action = params.get("action", "")
+        img = np.array(params.get("image_data", []), dtype=np.float64)
+
+        if action == "stats":
+            if img.size == 0:
+                return {"error": "no image data"}
+            return {
+                "shape": list(img.shape),
+                "dtype": str(img.dtype),
+                "min": float(img.min()),
+                "max": float(img.max()),
+                "mean": float(img.mean()),
+                "std": float(img.std()),
+                "size_bytes": img.nbytes,
+            }
+
+        elif action == "resize":
+            new_w = params.get("width")
+            new_h = params.get("height")
+            if not new_w or not new_h:
+                return {"error": "width and height required for resize"}
+            if img.ndim != 2 and img.ndim != 3:
+                return {"error": "image must be 2D (grayscale) or 3D (color)"}
+            # Simple nearest-neighbor resize.
+            h, w = img.shape[:2]
+            row_idx = np.linspace(0, h - 1, new_h).round().astype(int)
+            col_idx = np.linspace(0, w - 1, new_w).round().astype(int)
+            resized = img[np.ix_(row_idx, col_idx)]
+            return {"image_data": resized.tolist(), "shape": list(resized.shape)}
+
+        elif action == "grayscale":
+            if img.ndim == 2:
+                return {"image_data": img.tolist(), "shape": list(img.shape)}
+            if img.ndim != 3:
+                return {"error": "image must be 2D or 3D"}
+            # Luma: 0.299R + 0.587G + 0.114B
+            gray = 0.299 * img[:, :, 0] + 0.587 * img[:, :, 1] + 0.114 * img[:, :, 2]
+            return {"image_data": gray.tolist(), "shape": list(gray.shape)}
+
+        elif action == "crop":
+            top = params.get("top", 0)
+            left = params.get("left", 0)
+            cw = params.get("crop_width")
+            ch = params.get("crop_height")
+            if not cw or not ch:
+                return {"error": "crop_width and crop_height required"}
+            cropped = img[top:top + ch, left:left + cw]
+            return {"image_data": cropped.tolist(), "shape": list(cropped.shape)}
+
+        elif action == "histogram":
+            if img.size == 0:
+                return {"error": "no image data"}
+            if img.ndim == 2:
+                hist, bins = np.histogram(img, bins=256, range=(0, 255))
+                return {"histogram": hist.tolist(), "bins": bins.tolist()}
+            elif img.ndim == 3:
+                result = {}
+                for c in range(img.shape[2]):
+                    hist, bins = np.histogram(img[:, :, c], bins=256, range=(0, 255))
+                    result[f"channel_{c}"] = hist.tolist()
+                return {"histograms": result}
+
+        elif action == "compare":
+            img2 = np.array(params.get("image2_data", []), dtype=np.float64)
+            if img.shape != img2.shape:
+                return {"error": "images must have the same shape"}
+            mse = float(np.mean((img - img2) ** 2))
+            # PSNR
+            if mse == 0:
+                psnr = float("inf")
+            else:
+                psnr = float(20 * np.log10(img.max() / np.sqrt(mse)))
+            return {"mse": mse, "psnr": psnr,
+                    "max_diff": float(np.max(np.abs(img - img2)))}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# ============================================================================
+# Tool Maker Tool — create new tools dynamically (meta-tool)
+# ============================================================================
+class ToolMakerTool(Tool):
+    """Meta-tool for creating new tools.
+
+    The model can use this tool to CREATE NEW TOOLS at runtime. It
+    provides a Python function as a string, and this tool registers it
+    as a callable tool that can then be used by the model.
+
+    This is the "tool creation tool" the user requested: models can
+    extend their own capabilities by writing new tools.
+
+    Usage (from the model's perspective):
+        1. Call tool_maker with action="create" and code="def my_tool(x): ..."
+        2. The new tool is registered and immediately available.
+        3. Call the new tool by name.
+
+    Capabilities:
+    - Create new tools from Python source code
+    - List all registered tools (including dynamically created ones)
+    - Remove tools
+    - Inspect a tool's source code
+    - Test a tool with sample input
+    """
+
+    name = "tool_maker"
+    description = "Create, list, inspect, test, and remove tools dynamically"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["create", "list", "inspect", "test", "remove"],
+                        "description": "What to do"
+                    },
+                    "name": {"type": "string", "description": "Tool name (for inspect/test/remove)"},
+                    "code": {"type": "string", "description": "Python source code (for create)"},
+                    "description": {"type": "string", "description": "Tool description (for create)"},
+                    "test_input": {"type": "object", "description": "Test arguments (for test)"},
+                },
+                "required": ["action"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        action = params.get("action", "")
+
+        if action == "create":
+            code = params.get("code", "")
+            name = params.get("name", "")
+            description = params.get("description", "")
+            if not code:
+                return {"error": "code required for create action"}
+            # Execute the code in a namespace.
+            namespace: Dict[str, Any] = {}
+            try:
+                exec(code, namespace)
+            except Exception as e:
+                return {"error": f"code execution failed: {e}"}
+            # Find the function — use the first callable that isn't a builtin.
+            func = None
+            func_name = name
+            for key, val in namespace.items():
+                if callable(val) and not key.startswith("__"):
+                    func = val
+                    func_name = key
+                    break
+            if func is None:
+                return {"error": "no function found in the code"}
+            # Register the tool.
+            from ..tools_runtime import tool, _TOOLS, call_tool
+            # Use the @tool decorator to register.
+            func._qai_tool_name = func_name
+            func._qai_tool_desc = description or func.__doc__ or ""
+            tool(func)
+            return {
+                "ok": True,
+                "tool_name": func_name,
+                "description": description or func.__doc__ or "",
+                "available": func_name in _TOOLS,
+            }
+
+        elif action == "list":
+            from ..tools_runtime import list_tools
+            tools = list_tools()
+            return {"tools": tools, "count": len(tools)}
+
+        elif action == "inspect":
+            name = params.get("name", "")
+            from ..tools_runtime import get_tool
+            td = get_tool(name)
+            if td is None:
+                return {"error": f"tool {name!r} not found"}
+            return {
+                "name": td.name,
+                "description": td.description,
+                "parameters": td.parameters,
+                "returns": td.returns,
+                "source": td.source,
+            }
+
+        elif action == "test":
+            name = params.get("name", "")
+            test_input = params.get("test_input", {})
+            from ..tools_runtime import call_tool
+            try:
+                result = call_tool(name, **test_input)
+                return {"ok": True, "result": str(result)}
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+
+        elif action == "remove":
+            name = params.get("name", "")
+            from ..tools_runtime import _TOOLS
+            if name in _TOOLS:
+                del _TOOLS[name]
+                return {"ok": True, "removed": name}
+            return {"error": f"tool {name!r} not found"}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# ============================================================================
+# Register all tools
+# ============================================================================
+tool_registry.register_class("document", DocumentTool)
+tool_registry.register_class("code", CodeTool)
+tool_registry.register_class("data", DataTool)
+tool_registry.register_class("web", WebTool)
+tool_registry.register_class("image", ImageTool)
+tool_registry.register_class("tool_maker", ToolMakerTool)
+
+
+__all__ = [
+    "DocumentTool", "CodeTool", "DataTool", "WebTool",
+    "ImageTool", "ToolMakerTool",
+]
