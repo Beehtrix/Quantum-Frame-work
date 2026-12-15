@@ -3043,3 +3043,708 @@ __all__ = [
     "EncryptionService", "ConfigService", "HTTPClientService",
     "SSHService", "CloudStorageService", "EmailService",
 ]
+
+
+# ============================================================================
+# Archive Tool — compress and extract archives
+# ============================================================================
+class ArchiveTool(Tool):
+    """Archive compression/decompression tool.
+
+    Supports: zip, tar, gzip, bz2, lzma formats.
+    """
+    name = "archive"
+    description = "Compress and extract archives: zip, tar, gzip, bz2"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["compress", "extract", "list"], "description": "Archive action"},
+                    "path": {"type": "string", "description": "Archive file path"},
+                    "files": {"type": "array", "description": "Files to compress"},
+                    "directory": {"type": "string", "description": "Directory to compress or extract to"},
+                    "format": {"type": "string", "description": "zip, tar, gztar, bztar"},
+                },
+                "required": ["action", "path"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        import shutil, zipfile, tarfile
+        action = params.get("action", "")
+        path = params.get("path", "")
+        fmt = params.get("format", "zip")
+
+        if action == "compress":
+            files = params.get("files", [])
+            directory = params.get("directory", "")
+            try:
+                if directory:
+                    shutil.make_archive(path.replace(f".{fmt}", ""), fmt, directory)
+                    return {"ok": True, "path": path, "format": fmt}
+                elif files:
+                    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+                        for f in files:
+                            if os.path.exists(f):
+                                zf.write(f, os.path.basename(f))
+                    return {"ok": True, "path": path, "n_files": len(files)}
+                return {"error": "files or directory required"}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "extract":
+            dest = params.get("directory", ".")
+            try:
+                if path.endswith(".zip"):
+                    with zipfile.ZipFile(path) as zf:
+                        zf.extractall(dest)
+                elif path.endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2")):
+                    with tarfile.open(path) as tf:
+                        tf.extractall(dest)
+                else:
+                    return {"error": f"unsupported archive format: {path}"}
+                return {"ok": True, "extracted_to": dest}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "list":
+            try:
+                if path.endswith(".zip"):
+                    with zipfile.ZipFile(path) as zf:
+                        entries = zf.namelist()
+                elif path.endswith((".tar", ".tar.gz", ".tgz")):
+                    with tarfile.open(path) as tf:
+                        entries = tf.getnames()
+                else:
+                    return {"error": "unsupported format"}
+                return {"entries": entries, "count": len(entries)}
+            except Exception as e:
+                return {"error": str(e)}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# ============================================================================
+# Regex Tool — pattern matching and replacement
+# ============================================================================
+class RegexTool(Tool):
+    """Regular expression tool.
+
+    Provides: match, search, findall, sub, split, validate.
+    """
+    name = "regex"
+    description = "Regex operations: match, search, findall, sub, split, validate"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["match", "search", "findall", "sub", "split", "validate"], "description": "Regex action"},
+                    "pattern": {"type": "string", "description": "Regex pattern"},
+                    "text": {"type": "string", "description": "Text to process"},
+                    "replacement": {"type": "string", "description": "Replacement string (for sub)"},
+                    "flags": {"type": "string", "description": "Regex flags: i (ignore case), m (multiline), s (dotall)"},
+                },
+                "required": ["action", "pattern", "text"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        import re as _re
+        action = params.get("action", "")
+        pattern = params.get("pattern", "")
+        text = params.get("text", "")
+
+        flags = 0
+        for f in params.get("flags", ""):
+            if f == "i": flags |= _re.IGNORECASE
+            elif f == "m": flags |= _re.MULTILINE
+            elif f == "s": flags |= _re.DOTALL
+
+        try:
+            regex = _re.compile(pattern, flags)
+        except _re.error as e:
+            return {"error": f"invalid regex: {e}"}
+
+        if action == "match":
+            m = regex.match(text)
+            if m:
+                return {"matched": True, "groups": m.groups(), "span": list(m.span())}
+            return {"matched": False}
+
+        elif action == "search":
+            m = regex.search(text)
+            if m:
+                return {"found": True, "match": m.group(), "groups": m.groups(), "span": list(m.span())}
+            return {"found": False}
+
+        elif action == "findall":
+            matches = regex.findall(text)
+            return {"matches": matches, "count": len(matches)}
+
+        elif action == "sub":
+            replacement = params.get("replacement", "")
+            result = regex.sub(replacement, text)
+            return {"result": result, "n_subs": len(regex.findall(text))}
+
+        elif action == "split":
+            parts = regex.split(text)
+            return {"parts": parts, "count": len(parts)}
+
+        elif action == "validate":
+            try:
+                _re.compile(pattern)
+                return {"valid": True}
+            except _re.error as e:
+                return {"valid": False, "error": str(e)}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# ============================================================================
+# Diff Tool — compare files and text
+# ============================================================================
+class DiffTool(Tool):
+    """File/text comparison tool.
+
+    Provides: unified diff, side-by-side diff, semantic diff.
+    """
+    name = "diff"
+    description = "Compare files/text: unified diff, word diff, line diff"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["unified", "word", "line", "stat"], "description": "Diff type"},
+                    "text1": {"type": "string", "description": "First text"},
+                    "text2": {"type": "string", "description": "Second text"},
+                    "path1": {"type": "string", "description": "First file path (alternative to text1)"},
+                    "path2": {"type": "string", "description": "Second file path (alternative to text2)"},
+                    "context": {"type": "integer", "description": "Context lines (default 3)"},
+                },
+                "required": ["action"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        import difflib
+        action = params.get("action", "")
+
+        # Get text from params or files.
+        text1 = params.get("text1")
+        text2 = params.get("text2")
+        if text1 is None and params.get("path1"):
+            try: text1 = open(params["path1"]).read()
+            except: text1 = ""
+        if text2 is None and params.get("path2"):
+            try: text2 = open(params["path2"]).read()
+            except: text2 = ""
+        if text1 is None: text1 = ""
+        if text2 is None: text2 = ""
+
+        lines1 = text1.splitlines(keepends=True)
+        lines2 = text2.splitlines(keepends=True)
+
+        if action == "unified":
+            context = params.get("context", 3)
+            diff = list(difflib.unified_diff(lines1, lines2, n=context))
+            return {"diff": "".join(diff), "n_changes": len(diff)}
+
+        elif action == "word":
+            words1 = text1.split()
+            words2 = text2.split()
+            diff = list(difflib.unified_diff(words1, words2, lineterm=""))
+            return {"diff": "\n".join(diff), "n_changes": len(diff)}
+
+        elif action == "line":
+            diff = list(difflib.ndiff(lines1, lines2))
+            added = sum(1 for l in diff if l.startswith("+ "))
+            removed = sum(1 for l in diff if l.startswith("- "))
+            return {"diff": "".join(diff), "added": added, "removed": removed}
+
+        elif action == "stat":
+            ratio = difflib.SequenceMatcher(None, text1, text2).ratio()
+            lines1_set = set(text1.splitlines())
+            lines2_set = set(text2.splitlines())
+            common = lines1_set & lines2_set
+            only1 = lines1_set - lines2_set
+            only2 = lines2_set - lines1_set
+            return {"similarity": round(ratio, 4),
+                    "common_lines": len(common),
+                    "only_in_1": len(only1),
+                    "only_in_2": len(only2)}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# ============================================================================
+# Log Analysis Tool — parse and analyze log files
+# ============================================================================
+class LogAnalysisTool(Tool):
+    """Log file analysis tool.
+
+    Provides: parse logs, find errors, extract patterns, summarize.
+    """
+    name = "log_analysis"
+    description = "Parse, search, and analyze log files: find errors, patterns, stats"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["parse", "errors", "patterns", "summary", "filter"], "description": "Analysis action"},
+                    "path": {"type": "string", "description": "Log file path"},
+                    "content": {"type": "string", "description": "Log content (alternative to path)"},
+                    "level": {"type": "string", "description": "Log level filter: ERROR, WARN, INFO, DEBUG"},
+                    "pattern": {"type": "string", "description": "Search pattern"},
+                    "n": {"type": "integer", "description": "Max results"},
+                },
+                "required": ["action"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        import re as _re
+        action = params.get("action", "")
+        content = params.get("content", "")
+        path = params.get("path", "")
+        if not content and path:
+            try:
+                with open(path) as f:
+                    content = f.read()
+            except Exception as e:
+                return {"error": str(e)}
+        if not content:
+            return {"error": "no log content"}
+
+        lines = content.splitlines()
+
+        if action == "parse":
+            # Try to parse common log formats (Apache, syslog, JSON).
+            parsed = []
+            for line in lines:
+                entry = {"raw": line}
+                # Try JSON.
+                try:
+                    entry = json.loads(line)
+                    entry["format"] = "json"
+                except json.JSONDecodeError:
+                    # Try Apache/Nginx common: [timestamp] "METHOD path" status size
+                    m = _re.match(r'(\S+ \S+ \S+) \[(.+?)\] "(\S+) (\S+) (\S+)" (\d+) (\d+)', line)
+                    if m:
+                        entry = {"ip": m.group(1), "time": m.group(2), "method": m.group(3),
+                                 "path": m.group(4), "protocol": m.group(5), "status": int(m.group(6)),
+                                 "size": int(m.group(7)), "format": "apache"}
+                    else:
+                        # Try to extract level.
+                        for level in ["ERROR", "WARN", "WARNING", "INFO", "DEBUG", "TRACE", "FATAL"]:
+                            if level in line:
+                                entry["level"] = level
+                                break
+                parsed.append(entry)
+            return {"entries": parsed[:100], "total": len(parsed)}
+
+        elif action == "errors":
+            error_lines = [l for l in lines if any(w in l.upper() for w in ["ERROR", "FATAL", "CRITICAL", "EXCEPTION", "TRACEBACK"])]
+            n = params.get("n", 50)
+            return {"errors": error_lines[:n], "count": len(error_lines)}
+
+        elif action == "patterns":
+            pattern = params.get("pattern", "")
+            if not pattern:
+                # Find common patterns automatically.
+                from collections import Counter
+                # Extract timestamps and IPs as patterns.
+                ips = _re.findall(r'\d+\.\d+\.\d+\.\d+', content)
+                timestamps = _re.findall(r'\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}', content)
+                paths = _re.findall(r'GET (\S+) |POST (\S+) ', content)
+                return {"top_ips": Counter(ips).most_common(10),
+                        "n_timestamps": len(timestamps),
+                        "n_paths": len(paths)}
+            matches = _re.findall(pattern, content)
+            return {"matches": matches[:100], "count": len(matches)}
+
+        elif action == "summary":
+            from collections import Counter
+            levels = Counter()
+            for line in lines:
+                for level in ["ERROR", "WARN", "WARNING", "INFO", "DEBUG", "TRACE", "FATAL"]:
+                    if level in line:
+                        levels[level] += 1
+                        break
+            return {"total_lines": len(lines), "levels": dict(levels),
+                    "error_rate": round(levels.get("ERROR", 0) / max(len(lines), 1), 4)}
+
+        elif action == "filter":
+            level = params.get("level", "").upper()
+            pattern = params.get("pattern", "")
+            filtered = lines
+            if level:
+                filtered = [l for l in filtered if level in l.upper()]
+            if pattern:
+                filtered = [l for l in filtered if pattern in l]
+            n = params.get("n", 100)
+            return {"lines": filtered[:n], "count": len(filtered)}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# ============================================================================
+# API Tester Tool — test REST APIs
+# ============================================================================
+class APITesterTool(Tool):
+    """API testing tool.
+
+    Provides: send requests, run test suites, validate responses,
+    benchmark endpoints.
+    """
+    name = "api_tester"
+    description = "Test REST APIs: send requests, validate responses, benchmark"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["request", "test_suite", "benchmark"], "description": "API testing action"},
+                    "url": {"type": "string", "description": "API URL"},
+                    "method": {"type": "string", "description": "HTTP method"},
+                    "headers": {"type": "object", "description": "Request headers"},
+                    "body": {"type": "string", "description": "Request body"},
+                    "tests": {"type": "array", "description": "Test cases: [{name, url, method, expected_status}]"},
+                    "n_requests": {"type": "integer", "description": "Number of benchmark requests"},
+                },
+                "required": ["action"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        import urllib.request, urllib.error, time as _time
+        action = params.get("action", "")
+
+        if action == "request":
+            url = params.get("url", "")
+            method = params.get("method", "GET").upper()
+            headers = params.get("headers", {})
+            body = params.get("body")
+            if not url:
+                return {"error": "url required"}
+            try:
+                req = urllib.request.Request(url, method=method)
+                for k, v in headers.items():
+                    req.add_header(k, str(v))
+                if body:
+                    req.data = body.encode()
+                t0 = _time.perf_counter()
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    content = resp.read().decode("utf-8", errors="replace")
+                    elapsed = (_time.perf_counter() - t0) * 1000
+                    try:
+                        data = json.loads(content)
+                    except json.JSONDecodeError:
+                        data = None
+                    return {"status": resp.status, "latency_ms": round(elapsed, 2),
+                            "headers": dict(resp.headers), "data": data, "content": content[:2000] if data is None else None}
+            except urllib.error.HTTPError as e:
+                return {"error": f"HTTP {e.code}: {e.reason}", "status": e.code}
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "test_suite":
+            tests = params.get("tests", [])
+            results = []
+            for test in tests:
+                name = test.get("name", "unnamed")
+                url = test.get("url", "")
+                method = test.get("method", "GET").upper()
+                expected = test.get("expected_status", 200)
+                try:
+                    req = urllib.request.Request(url, method=method)
+                    with urllib.request.urlopen(req, timeout=30) as resp:
+                        actual = resp.status
+                        passed = actual == expected
+                        results.append({"name": name, "url": url, "method": method,
+                                        "expected": expected, "actual": actual, "passed": passed})
+                except urllib.error.HTTPError as e:
+                    passed = e.code == expected
+                    results.append({"name": name, "url": url, "method": method,
+                                    "expected": expected, "actual": e.code, "passed": passed})
+                except Exception as e:
+                    results.append({"name": name, "url": url, "method": method,
+                                    "expected": expected, "actual": None, "passed": False, "error": str(e)})
+            passed_count = sum(1 for r in results if r["passed"])
+            return {"results": results, "total": len(results), "passed": passed_count,
+                    "failed": len(results) - passed_count}
+
+        elif action == "benchmark":
+            url = params.get("url", "")
+            n = params.get("n_requests", 10)
+            method = params.get("method", "GET").upper()
+            if not url:
+                return {"error": "url required"}
+            latencies = []
+            errors = 0
+            for _ in range(n):
+                try:
+                    req = urllib.request.Request(url, method=method)
+                    t0 = _time.perf_counter()
+                    with urllib.request.urlopen(req, timeout=30) as resp:
+                        resp.read()
+                        latencies.append((_time.perf_counter() - t0) * 1000)
+                except Exception:
+                    errors += 1
+            if latencies:
+                lat_arr = np.array(latencies)
+                return {"n_requests": n, "n_errors": errors,
+                        "latency_ms_mean": round(float(lat_arr.mean()), 2),
+                        "latency_ms_p50": round(float(np.percentile(lat_arr, 50)), 2),
+                        "latency_ms_p95": round(float(np.percentile(lat_arr, 95)), 2),
+                        "latency_ms_max": round(float(lat_arr.max()), 2),
+                        "throughput_qps": round(n / max(sum(latencies) / 1000, 0.001), 2)}
+            return {"error": "all requests failed", "n_errors": errors}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# ============================================================================
+# Vector DB Tool — store and search embeddings
+# ============================================================================
+class VectorDBTool(Tool):
+    """Vector database tool for similarity search.
+
+    Provides: store embeddings, search by similarity, update/delete.
+    Uses numpy for similarity computation (cosine, L2).
+    """
+    name = "vector_db"
+    description = "Store and search embeddings: insert, search, update, delete (numpy-backed)"
+
+    _stores: dict = {}  # class-level: store_name -> {vectors, metadata}
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["insert", "search", "list", "delete", "clear"], "description": "Vector DB action"},
+                    "store": {"type": "string", "description": "Store/collection name"},
+                    "vector": {"type": "array", "description": "Embedding vector"},
+                    "metadata": {"type": "object", "description": "Associated metadata"},
+                    "query": {"type": "array", "description": "Query vector (for search)"},
+                    "k": {"type": "integer", "description": "Top-k results (default 5)"},
+                    "metric": {"type": "string", "description": "cosine or l2 (default cosine)"},
+                },
+                "required": ["action", "store"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        action = params.get("action", "")
+        store_name = params.get("store", "default")
+
+        if store_name not in self._stores:
+            self._stores[store_name] = {"vectors": [], "metadata": []}
+        store = self._stores[store_name]
+
+        if action == "insert":
+            vec = np.array(params.get("vector", []), dtype=np.float64)
+            meta = params.get("metadata", {})
+            if vec.size == 0:
+                return {"error": "vector required"}
+            store["vectors"].append(vec)
+            store["metadata"].append(meta)
+            return {"ok": True, "id": len(store["vectors"]) - 1, "store_size": len(store["vectors"])}
+
+        elif action == "search":
+            query = np.array(params.get("query", []), dtype=np.float64)
+            k = params.get("k", 5)
+            metric = params.get("metric", "cosine")
+            if query.size == 0 or not store["vectors"]:
+                return {"results": [], "count": 0}
+            vectors = np.array(store["vectors"])
+            if metric == "cosine":
+                # Cosine similarity.
+                query_norm = query / (np.linalg.norm(query) + 1e-8)
+                vec_norms = vectors / (np.linalg.norm(vectors, axis=1, keepdims=True) + 1e-8)
+                sims = vec_norms @ query_norm
+            else:
+                # L2 distance (lower = more similar).
+                sims = -np.sqrt(((vectors - query) ** 2).sum(axis=1))
+            top_k = np.argsort(sims)[::-1][:k]
+            results = []
+            for idx in top_k:
+                results.append({
+                    "id": int(idx),
+                    "score": round(float(sims[idx]), 6),
+                    "metadata": store["metadata"][idx],
+                })
+            return {"results": results, "count": len(results)}
+
+        elif action == "list":
+            return {"store": store_name, "size": len(store["vectors"])}
+
+        elif action == "delete":
+            idx = params.get("id")
+            if idx is not None and 0 <= idx < len(store["vectors"]):
+                store["vectors"].pop(idx)
+                store["metadata"].pop(idx)
+                return {"ok": True, "deleted_id": idx}
+            return {"error": "invalid id"}
+
+        elif action == "clear":
+            store["vectors"] = []
+            store["metadata"] = []
+            return {"ok": True, "cleared": store_name}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# ============================================================================
+# Security Scanner Tool — scan code for vulnerabilities
+# ============================================================================
+class SecurityScannerTool(Tool):
+    """Code security scanner.
+
+    Provides: scan Python code for common vulnerabilities,
+    detect hardcoded secrets, find dangerous patterns.
+    """
+    name = "security_scanner"
+    description = "Scan code for vulnerabilities: hardcoded secrets, dangerous patterns, injection risks"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["scan", "scan_file", "scan_dir"], "description": "Scan action"},
+                    "code": {"type": "string", "description": "Code to scan (for scan)"},
+                    "path": {"type": "string", "description": "File or directory path"},
+                },
+                "required": ["action"]
+            }
+        }
+
+    # Patterns that indicate vulnerabilities.
+    VULN_PATTERNS = [
+        ("hardcoded_password", r'password\s*=\s*["\'][^"\']+["\']', "HIGH", "Hardcoded password detected"),
+        ("hardcoded_api_key", r'api_key\s*=\s*["\'][^"\']+["\']', "HIGH", "Hardcoded API key detected"),
+        ("hardcoded_secret", r'secret\s*=\s*["\'][^"\']+["\']', "HIGH", "Hardcoded secret detected"),
+        ("sql_injection", r'execute\s*\(\s*f["\'].*\{.*\}.*["\']', "CRITICAL", "Potential SQL injection (f-string in execute)"),
+        ("sql_injection2", r'execute\s*\(\s*["\'].*\+.*["\']', "CRITICAL", "Potential SQL injection (string concat in execute)"),
+        ("eval_input", r'eval\s*\(\s*input\s*\(', "CRITICAL", "eval() on user input — code injection risk"),
+        ("os_system", r'os\.system\s*\(', "HIGH", "os.system() — command injection risk, use subprocess"),
+        ("pickle_load", r'pickle\.loads?\s*\(', "HIGH", "pickle.load — deserialization attack risk"),
+        ("yaml_load", r'yaml\.load\s*\((?!.*Loader)', "HIGH", "yaml.load without Loader — unsafe deserialization"),
+        ("shell_true", r'subprocess\.\w+\(.*shell\s*=\s*True', "MEDIUM", "shell=True — command injection risk"),
+        ("verify_false", r'verify\s*=\s*False', "MEDIUM", "SSL verification disabled"),
+        ("debug_true", r'DEBUG\s*=\s*True', "MEDIUM", "DEBUG mode enabled — information leakage in production"),
+        ("wildcard_import", r'from\s+\S+\s+import\s+\*', "LOW", "Wildcard import — namespace pollution"),
+        ("bare_except", r'except\s*:', "LOW", "Bare except — catches SystemExit/KeyboardInterrupt"),
+    ]
+
+    def execute(self, params: dict) -> dict:
+        import re as _re
+        action = params.get("action", "")
+
+        if action == "scan":
+            code = params.get("code", "")
+            return self._scan_code(code)
+
+        elif action == "scan_file":
+            path = params.get("path", "")
+            try:
+                with open(path) as f:
+                    code = f.read()
+                result = self._scan_code(code)
+                result["file"] = path
+                return result
+            except Exception as e:
+                return {"error": str(e)}
+
+        elif action == "scan_dir":
+            path = params.get("path", ".")
+            all_findings = []
+            for root, dirs, files in os.walk(path):
+                for fname in files:
+                    if fname.endswith(".py"):
+                        fpath = os.path.join(root, fname)
+                        try:
+                            with open(fpath) as f:
+                                code = f.read()
+                            result = self._scan_code(code)
+                            for finding in result["findings"]:
+                                finding["file"] = fpath
+                            all_findings.extend(result["findings"])
+                        except Exception:
+                            pass
+            return {"findings": all_findings, "total": len(all_findings),
+                    "n_files_scanned": sum(1 for _ in os.walk(path))}
+
+        return {"error": f"unknown action: {action}"}
+
+    def _scan_code(self, code: str) -> dict:
+        import re as _re
+        findings = []
+        for name, pattern, severity, message in self.VULN_PATTERNS:
+            for match in _re.finditer(pattern, code, _re.IGNORECASE):
+                line_num = code[:match.start()].count("\n") + 1
+                findings.append({
+                    "type": name,
+                    "severity": severity,
+                    "message": message,
+                    "line": line_num,
+                    "match": match.group()[:100],
+                })
+        severity_count = {}
+        for f in findings:
+            severity_count[f["severity"]] = severity_count.get(f["severity"], 0) + 1
+        return {"findings": findings, "total": len(findings),
+                "by_severity": severity_count}
+
+
+# Register all new tools.
+tool_registry.register_class("archive", ArchiveTool)
+tool_registry.register_class("regex", RegexTool)
+tool_registry.register_class("diff", DiffTool)
+tool_registry.register_class("log_analysis", LogAnalysisTool)
+tool_registry.register_class("api_tester", APITesterTool)
+tool_registry.register_class("vector_db", VectorDBTool)
+tool_registry.register_class("security_scanner", SecurityScannerTool)
+
+
+# Final __all__.
+__all__ = [
+    # v1.9.1 tools
+    "DocumentTool", "CodeTool", "DataTool", "WebTool",
+    "ImageTool", "ToolMakerTool",
+    # v1.9.2 tools
+    "FileSystemTool", "ProcessTool", "TestingTool",
+    "NotifyTool", "ChartTool", "PDFTool",
+    # v1.9.3 services
+    "GitService", "DatabaseService", "SchedulerService", "MLService",
+    # v1.9.4 services
+    "EncryptionService", "ConfigService", "HTTPClientService",
+    "SSHService", "CloudStorageService", "EmailService",
+    # v1.9.5 tools
+    "ArchiveTool", "RegexTool", "DiffTool", "LogAnalysisTool",
+    "APITesterTool", "VectorDBTool", "SecurityScannerTool",
+]

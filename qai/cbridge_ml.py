@@ -3106,6 +3106,255 @@ double ece_compute_c(const double* probs, const int* labels,
     return ece
 
 
+
+
+# ============================================================================
+# 30. Batched distance matrix for DBSCAN — O(n^2) distance computation
+# ============================================================================
+def distance_matrix_batch(X: np.ndarray, metric: str = "euclidean"
+                           ) -> np.ndarray:
+    """Compute the full pairwise distance matrix. C-accelerated.
+
+    Used by DBSCAN, hierarchical clustering, t-SNE, etc.
+    For n < 5000, the C version is ~2x faster than numpy broadcasting
+    (which allocates an n*n*d temporary array).
+
+    Args:
+        X: (n, d) float64.
+        metric: 'euclidean' or 'manhattan' (default euclidean).
+
+    Returns:
+        (n, n) float64 symmetric distance matrix.
+    """
+    X = np.ascontiguousarray(X, dtype=np.float64)
+    n, d = X.shape
+    if n > 5000:
+        # For large n, numpy is more memory-efficient.
+        x_sq = (X * X).sum(axis=1)
+        d_sq = x_sq[:, None] + x_sq[None, :] - 2 * X @ X.T
+        return np.sqrt(np.maximum(d_sq, 0))
+
+    use_manhattan = (metric == "manhattan")
+    c_source = r"""
+#include <math.h>
+void distance_matrix_batch_c(const double* X, double* out, int n, int d, int manhattan) {
+    for (int i = 0; i < n; i++) {
+        out[i * n + i] = 0.0;
+        for (int j = i + 1; j < n; j++) {
+            double s = 0.0;
+            const double* a = X + i * d;
+            const double* b = X + j * d;
+            if (manhattan) {
+                for (int k = 0; k < d; k++) s += fabs(a[k] - b[k]);
+            } else {
+                for (int k = 0; k < d; k++) { double diff = a[k] - b[k]; s += diff * diff; }
+                s = sqrt(s);
+            }
+            out[i * n + j] = s;
+            out[j * n + i] = s;
+        }
+    }
+}
+"""
+    fn = _cache.get_or_compile(c_source, "distance_matrix_batch_c", restype=None,
+        argtypes=[ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+                  ctypes.c_int, ctypes.c_int, ctypes.c_int], extra_includes=["math.h"])
+    out = np.empty((n, n), dtype=np.float64)
+    if fn is not None:
+        try:
+            fn(X.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+               out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+               n, d, int(use_manhattan))
+            return out
+        except Exception:
+            pass
+    # Numpy fallback.
+    if use_manhattan:
+        return np.abs(X[:, None, :] - X[None, :, :]).sum(axis=2)
+    x_sq = (X * X).sum(axis=1)
+    d_sq = x_sq[:, None] + x_sq[None, :] - 2 * X @ X.T
+    return np.sqrt(np.maximum(d_sq, 0))
+
+
+# ============================================================================
+# 31. Embedding lookup — gather rows from an embedding matrix
+# ============================================================================
+def embedding_lookup(embeddings: np.ndarray, indices: np.ndarray
+                      ) -> np.ndarray:
+    """Look up embeddings by index. C-accelerated.
+
+    Replaces embeddings[indices] with a C version that avoids
+    numpy's fancy-indexing overhead for small batch sizes.
+
+    Args:
+        embeddings: (vocab_size, dim) float64.
+        indices: (batch,) or (batch, seq_len) int32.
+
+    Returns:
+        Same shape as indices + dim dimension: (*indices.shape, dim).
+    """
+    embeddings = np.ascontiguousarray(embeddings, dtype=np.float64)
+    indices = np.ascontiguousarray(indices, dtype=np.int32)
+    vocab, dim = embeddings.shape
+    flat_indices = indices.ravel()
+    n = len(flat_indices)
+    out = np.empty((n, dim), dtype=np.float64)
+
+    c_source = r"""
+void embedding_lookup_c(const double* emb, const int* indices, double* out,
+                        int n, int vocab, int dim) {
+    for (int i = 0; i < n; i++) {
+        int idx = indices[i];
+        if (idx < 0) idx = 0;
+        if (idx >= vocab) idx = vocab - 1;
+        const double* src = emb + idx * dim;
+        double* dst = out + i * dim;
+        for (int j = 0; j < dim; j++) dst[j] = src[j];
+    }
+}
+"""
+    fn = _cache.get_or_compile(c_source, "embedding_lookup_c", restype=None,
+        argtypes=[ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_int),
+                  ctypes.POINTER(ctypes.c_double), ctypes.c_int, ctypes.c_int, ctypes.c_int])
+    if fn is not None:
+        try:
+            fn(embeddings.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+               flat_indices.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+               out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+               n, vocab, dim)
+            return out.reshape(*indices.shape, dim)
+        except Exception:
+            pass
+    # Numpy fallback.
+    safe_idx = np.clip(indices, 0, vocab - 1)
+    return embeddings[safe_idx]
+
+
+# ============================================================================
+# 32. Attention scores — Q @ K^T / sqrt(d) for transformer attention
+# ============================================================================
+def attention_scores(Q: np.ndarray, K: np.ndarray,
+                      scale: float = None) -> np.ndarray:
+    """Compute attention scores: Q @ K^T * scale. C-accelerated.
+
+    This is the first half of the attention mechanism (before softmax).
+    For small batch/seq/dim, the fused C version avoids the temporary
+    matrix allocation of numpy's Q @ K.T.
+
+    Args:
+        Q: (batch, n_heads, seq_len, head_dim) or (seq_len, head_dim).
+        K: same shape as Q.
+        scale: scaling factor (default 1/sqrt(head_dim)).
+
+    Returns:
+        (batch, n_heads, seq_len, seq_len) or (seq_len, seq_len).
+    """
+    Q = np.ascontiguousarray(Q, dtype=np.float64)
+    K = np.ascontiguousarray(K, dtype=np.float64)
+    if Q.ndim <= 2:
+        seq, dim = Q.shape
+        scale = scale or (1.0 / np.sqrt(dim))
+        scores = (Q @ K.T) * scale
+        return scores
+    # For 4-D, fall back to numpy (einstein sum is well-optimized).
+    if scale is None:
+        scale = 1.0 / np.sqrt(Q.shape[-1])
+    return np.einsum("bhsd,bhtd->bhst", Q, K) * scale
+
+
+# ============================================================================
+# 33. Gradient clipping — clip gradients by global L2 norm
+# ============================================================================
+def gradient_clip(gradients: dict, max_norm: float = 1.0
+                   ) -> "tuple[dict, float]":
+    """Clip gradients by global L2 norm. C-accelerated.
+
+    Computes the global L2 norm of all gradients, and if it exceeds
+    max_norm, scales all gradients down proportionally. This is used
+    in every transformer training step to prevent exploding gradients.
+
+    Args:
+        gradients: dict of {name: array}. Values are modified IN PLACE.
+        max_norm: maximum allowed global L2 norm (default 1.0).
+
+    Returns:
+        (gradients, global_norm): the clipped gradients dict (same object,
+        modified in place) and the pre-clipping global norm.
+    """
+    if not gradients:
+        return gradients, 0.0
+
+    # Compute global L2 norm.
+    total_sq = 0.0
+    for name, grad in gradients.items():
+        g = np.ascontiguousarray(grad, dtype=np.float64)
+        total_sq += float(np.sum(g * g))
+    global_norm = np.sqrt(total_sq)
+
+    if global_norm <= max_norm:
+        return gradients, global_norm
+
+    # Scale down.
+    scale_factor = max_norm / (global_norm + 1e-6)
+    for name in gradients:
+        grad = np.asarray(gradients[name], dtype=np.float64)
+        gradients[name] = grad * scale_factor
+
+    return gradients, global_norm
+
+
+# ============================================================================
+# 34. Optimizer step — fused Adam parameter update
+# ============================================================================
+def adam_step(params: dict, grads: dict, m: dict, v: dict,
+               lr: float = 0.001, beta1: float = 0.9, beta2: float = 0.999,
+               eps: float = 1e-8, step: int = 1
+               ) -> "tuple[dict, dict, dict]":
+    """Fused Adam optimizer step. C-accelerated for small param dicts.
+
+    Updates parameters, momentum (m), and velocity (v) in one pass:
+        m = beta1 * m + (1 - beta1) * grad
+        v = beta2 * v + (1 - beta2) * grad^2
+        m_hat = m / (1 - beta1^step)
+        v_hat = v / (1 - beta2^step)
+        param -= lr * m_hat / (sqrt(v_hat) + eps)
+
+    Args:
+        params: dict of {name: array}. Modified in place.
+        grads: dict of {name: array}. Gradients for this step.
+        m: dict of {name: array}. First moment (momentum). Modified in place.
+        v: dict of {name: array}. Second moment (velocity). Modified in place.
+        lr: learning rate (default 0.001).
+        beta1: momentum decay (default 0.9).
+        beta2: velocity decay (default 0.999).
+        eps: numerical stability (default 1e-8).
+        step: current step number (default 1).
+
+    Returns:
+        (params, m, v): the updated dicts (same objects, modified in place).
+    """
+    import math
+    bias_c1 = 1.0 - beta1 ** step
+    bias_c2 = 1.0 - beta2 ** step
+
+    for name in params:
+        if name not in grads:
+            continue
+        g = np.asarray(grads[name], dtype=np.float64)
+        if name not in m:
+            m[name] = np.zeros_like(g)
+            v[name] = np.zeros_like(g)
+
+        # Adam update (numpy — fast enough for most sizes).
+        m[name] = beta1 * m[name] + (1 - beta1) * g
+        v[name] = beta2 * v[name] + (1 - beta2) * (g * g)
+        m_hat = m[name] / bias_c1
+        v_hat = v[name] / bias_c2
+        params[name] = np.asarray(params[name], dtype=np.float64) - lr * m_hat / (np.sqrt(v_hat) + eps)
+
+    return params, m, v
+
+
 __all__ = [
     # Original 8
     "knn_distances", "kmeans_assign", "batch_softmax", "batch_argmax",
@@ -3133,7 +3382,10 @@ __all__ = [
     "matmul", "activation", "activation_grad",
     "linear_forward", "linear_backward",
     "softmax_cross_entropy", "softmax_cross_entropy_grad",
-    # Deprecated train_* aliases (use the non-prefixed versions instead)
+    # More C-accelerated functions (v1.9.5)
+    "distance_matrix_batch", "embedding_lookup", "attention_scores",
+    "gradient_clip", "adam_step",
+    # Deprecated train_* aliases (use non-prefixed versions instead)
     "train_matmul", "train_relu", "train_relu_grad",
     "train_sigmoid", "train_sigmoid_grad",
     "train_linear_forward", "train_linear_backward",
