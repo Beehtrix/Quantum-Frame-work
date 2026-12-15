@@ -972,20 +972,17 @@ class Model:
         """Save model to file.
 
         Args:
-            path: Output file path. The extension determines the format
-                if `format` is not specified:
-                - ".qmodel" (default): qai native format (pickle-based)
-                - ".gguf": GGUF format (for llama.cpp / Ollama / LM Studio)
-                - ".onnx": ONNX format (for cross-framework deployment)
-                - ".exe"/".qexe": self-contained executable (runs anywhere)
-            format: Explicit format override. One of:
-                - "qmodel" (default): native qai format
-                - "gguf": GGUF container (real GGUF tooling can read it)
-                - "onnx": ONNX standard format
-                - "exl2": EXL2 format (for exllamav2; requires the
-                  exllamav2 library and an HF source directory)
+            path: Output file path. All formats use .qmodel extension —
+                the format= argument controls what's INSIDE the bundle,
+                not the file extension. The bundle is always a qai bundle.
+            format: What to put inside the .qmodel:
+                - "qmodel" (default): native qai format (pickle-based)
+                - "gguf": GGUF format (for llama.cpp / Ollama / LM Studio)
+                - "onnx": ONNX format (for cross-framework deployment)
+                - "exl2": EXL2 format (for exllamav2)
                 - "executable": self-contained encrypted executable
-                  (includes model + runtime + tools; runs without Python)
+                  (includes model + runtime + tools; runs without Python.
+                  Still a .qmodel file — not a .exe.)
             **kwargs: Additional arguments for the executable format:
                 - encrypt_key: AES encryption key
                 - sign_key: HMAC-SHA256 signing key
@@ -998,8 +995,8 @@ class Model:
 
         Example:
             >>> m.save("my_model.qmodel")
-            >>> m.save("my_model.gguf", format="gguf")
-            >>> m.save("my_agent.exe", format="executable",
+            >>> m.save("my_model.qmodel", format="gguf")
+            >>> m.save("my_agent.qmodel", format="executable",
             ...        encrypt_key="secret", tools=[search_web])
         """
         from .persistence import save_model

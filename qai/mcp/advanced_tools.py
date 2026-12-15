@@ -91,7 +91,13 @@ class DocumentTool(Tool):
                                  "search", "split", "merge", "template",
                                  "edit", "find", "replace", "format",
                                  "skim", "annotate", "goto_line",
-                                 "insert_at", "delete_lines", "list_sections"],
+                                 "insert_at", "delete_lines", "list_sections",
+                                 "metadata", "word_count", "toc", "add_header",
+                                 "add_footer", "set_style", "add_table",
+                                 "track_changes", "word_frequency",
+                                 "spell_check", "outline", "readability",
+                                 "extract_tables", "add_page_break",
+                                 "set_page_margins", "compare_docs"],
                         "description": "What to do with the document"
                     },
                     "path": {"type": "string", "description": "File path (for read/write)"},
@@ -430,6 +436,298 @@ class DocumentTool(Tool):
                         sections.append({"line": i + 1, "level": int(m.group(1)),
                                          "title": m.group(2)})
             return {"sections": sections, "count": len(sections)}
+
+        elif action == "metadata":
+            # Get or set document metadata (title, author, subject, keywords, etc.)
+            meta_action = params.get("meta_action", "get")  # get or set
+            content = params.get("content", "")
+            if meta_action == "get":
+                # Extract metadata from frontmatter (YAML) or HTML meta tags.
+                meta = {}
+                # YAML frontmatter.
+                if content.startswith("---"):
+                    end = content.find("---", 3)
+                    if end > 0:
+                        frontmatter = content[3:end].strip()
+                        for line in frontmatter.splitlines():
+                            if ":" in line:
+                                k, v = line.split(":", 1)
+                                meta[k.strip()] = v.strip()
+                # HTML meta tags.
+                for m in re.finditer(r'<meta\s+name="([^"]+)"\s+content="([^"]*)"', content, re.IGNORECASE):
+                    meta[m.group(1)] = m.group(2)
+                # Default fields.
+                meta.setdefault("title", "")
+                meta.setdefault("author", "")
+                meta.setdefault("subject", "")
+                meta.setdefault("keywords", "")
+                meta.setdefault("created", "")
+                meta.setdefault("modified", "")
+                meta["char_count"] = len(content)
+                meta["word_count"] = len(content.split())
+                meta["line_count"] = content.count("\n") + 1
+                return meta
+            elif meta_action == "set":
+                meta = params.get("metadata", {})
+                # Add as YAML frontmatter.
+                lines = ["---"]
+                for k, v in meta.items():
+                    lines.append(f"{k}: {v}")
+                lines.append("---")
+                lines.append("")
+                result = "\n".join(lines) + content
+                return {"content": result, "metadata": meta}
+
+        elif action == "word_count":
+            # Detailed word count analysis.
+            content = params.get("content", "")
+            words = content.split()
+            sentences = [s.strip() for s in re.split(r"[.!?]+", content) if s.strip()]
+            paragraphs = [p.strip() for p in content.split("\n\n") if p.strip()]
+            # Word frequency.
+            from collections import Counter
+            word_freq = Counter(w.lower().strip(".,!?;:\"'()[]{}") for w in words)
+            return {
+                "total_words": len(words),
+                "unique_words": len(word_freq),
+                "total_sentences": len(sentences),
+                "total_paragraphs": len(paragraphs),
+                "total_characters": len(content),
+                "total_characters_no_spaces": len(content.replace(" ", "")),
+                "avg_words_per_sentence": round(len(words) / max(len(sentences), 1), 1),
+                "avg_sentence_length_chars": round(len(content) / max(len(sentences), 1), 1),
+                "reading_time_minutes": round(len(words) / 200, 1),
+                "speaking_time_minutes": round(len(words) / 130, 1),
+                "top_10_words": word_freq.most_common(10),
+                "lexical_diversity": round(len(word_freq) / max(len(words), 1), 4),
+            }
+
+        elif action == "word_frequency":
+            # Word frequency analysis.
+            content = params.get("content", "")
+            n = params.get("n", 20)
+            from collections import Counter
+            words = [w.lower().strip(".,!?;:\"'()[]{}") for w in content.split()]
+            freq = Counter(words)
+            # Remove common stop words.
+            stop_words = {"the", "a", "an", "and", "or", "but", "in", "on", "at",
+                          "to", "of", "is", "are", "was", "were", "be", "been",
+                          "have", "has", "had", "do", "does", "did", "will",
+                          "would", "could", "should", "may", "might", "can",
+                          "this", "that", "these", "those", "i", "you", "he",
+                          "she", "it", "we", "they", "as", "by", "for", "with",
+                          "from", "not", "no", "if", "then", "so", "than"}
+            meaningful = {w: c for w, c in freq.items() if w not in stop_words and len(w) > 2}
+            return {"word_frequency": dict(sorted(meaningful.items(), key=lambda x: -x[1])[:n]),
+                    "total_unique": len(freq), "n_returned": min(n, len(meaningful))}
+
+        elif action == "toc":
+            # Generate a table of contents from headings.
+            content = params.get("content", "")
+            lines = content.splitlines()
+            toc = []
+            for line in lines:
+                if line.startswith("#"):
+                    level = len(line) - len(line.lstrip("#"))
+                    title = line.lstrip("#").strip()
+                    indent = "  " * (level - 1)
+                    toc.append(f"{indent}- {title}")
+            return {"toc": "\n".join(toc), "n_entries": len(toc)}
+
+        elif action == "add_header":
+            # Add a header that repeats at the top of every "page" (section).
+            content = params.get("content", "")
+            header = params.get("header", "")
+            # In markdown, we add it as a comment block at the top.
+            result = f"<!-- HEADER: {header} -->\n\n{content}"
+            return {"content": result, "header": header}
+
+        elif action == "add_footer":
+            # Add a footer at the bottom.
+            content = params.get("content", "")
+            footer = params.get("footer", "")
+            result = f"{content}\n\n---\n<!-- FOOTER: {footer} -->"
+            return {"content": result, "footer": footer}
+
+        elif action == "set_style":
+            # Set document-wide style (font, size, color, alignment).
+            content = params.get("content", "")
+            style = params.get("style", {})
+            # Apply as a CSS/HTML style block or markdown metadata.
+            style_lines = ["<!-- STYLE"]
+            for k, v in style.items():
+                style_lines.append(f"  {k}: {v}")
+            style_lines.append("-->")
+            result = "\n".join(style_lines) + "\n\n" + content
+            return {"content": result, "style": style}
+
+        elif action == "add_table":
+            # Add a markdown table from data.
+            headers = params.get("headers", [])
+            rows = params.get("rows", [])
+            if not headers:
+                return {"error": "headers required"}
+            lines = ["| " + " | ".join(headers) + " |",
+                     "|" + "|".join(["---"] * len(headers)) + "|"]
+            for row in rows:
+                lines.append("| " + " | ".join(str(c) for c in row) + " |")
+            table = "\n".join(lines)
+            content = params.get("content", "")
+            result = content + "\n\n" + table if content else table
+            return {"content": result, "table": table, "n_rows": len(rows)}
+
+        elif action == "track_changes":
+            # Track changes mode: record edits as marked-up text.
+            content = params.get("content", "")
+            old_text = params.get("old_text", "")
+            new_text = params.get("new_text", "")
+            if old_text not in content:
+                return {"error": "old_text not found in content"}
+            # Markdown strikethrough for deletion, bold for addition.
+            tracked = content.replace(old_text, f"~~{old_text}~~ **{new_text}**", 1)
+            return {"content": tracked, "change": f"~~{old_text}~~ **{new_text}**"}
+
+        elif action == "spell_check":
+            # Basic spell check against a common-words dictionary.
+            content = params.get("content", "")
+            words = re.findall(r'\b[a-z]+\b', content.lower())
+            # Very basic: check for double letters, common misspellings.
+            common_misspellings = {
+                "teh": "the", "recieve": "receive", "occured": "occurred",
+                "seperate": "separate", "definately": "definitely",
+                "untill": "until", "wich": "which", "thier": "their",
+                "wont": "won't", "dont": "don't", "cant": "can't",
+                "couldnt": "couldn't", "shouldnt": "shouldn't",
+                "wouldnt": "wouldn't", "isnt": "isn't", "wasnt": "wasn't",
+                "havent": "haven't", "hasnt": "hasn't", "hadnt": "hadn't",
+                "alot": "a lot", "thru": "through", "tho": "though",
+                "u": "you", "ur": "your", "r": "are", "n": "and",
+            }
+            errors = []
+            for word in words:
+                if word in common_misspellings:
+                    errors.append({"word": word, "suggestion": common_misspellings[word]})
+            return {"errors": errors, "count": len(errors),
+                    "n_words_checked": len(words)}
+
+        elif action == "outline":
+            # Generate a hierarchical outline of the document.
+            content = params.get("content", "")
+            lines = content.splitlines()
+            outline = []
+            for line in lines:
+                if line.startswith("#"):
+                    level = len(line) - len(line.lstrip("#"))
+                    title = line.lstrip("#").strip()
+                    outline.append({"level": level, "title": title, "type": "heading"})
+                elif line.strip().startswith("- ") or line.strip().startswith("* "):
+                    outline.append({"level": 1, "title": line.strip()[2:], "type": "list_item"})
+                elif line.strip() and not line.startswith("<!--"):
+                    # First sentence of a paragraph.
+                    first_sentence = line.split(".")[0].strip()
+                    if first_sentence:
+                        outline.append({"level": 0, "title": first_sentence[:100], "type": "paragraph"})
+            return {"outline": outline, "n_items": len(outline)}
+
+        elif action == "readability":
+            # Compute readability scores.
+            content = params.get("content", "")
+            words = content.split()
+            sentences = [s for s in re.split(r"[.!?]+", content) if s.strip()]
+            # Count syllables (simplified: count vowel groups).
+            def count_syllables(word):
+                word = word.lower()
+                count = 0
+                prev_vowel = False
+                for c in word:
+                    is_vowel = c in "aeiouy"
+                    if is_vowel and not prev_vowel:
+                        count += 1
+                    prev_vowel = is_vowel
+                return max(count, 1)
+            total_syllables = sum(count_syllables(w) for w in words)
+            n_words = max(len(words), 1)
+            n_sentences = max(len(sentences), 1)
+            # Flesch Reading Ease.
+            flesch = 206.835 - 1.015 * (n_words / n_sentences) - 84.6 * (total_syllables / n_words)
+            # Flesch-Kincaid Grade Level.
+            fk_grade = 0.39 * (n_words / n_sentences) + 11.8 * (total_syllables / n_words) - 15.59
+            if flesch >= 90: level = "Very Easy (5th grade)"
+            elif flesch >= 80: level = "Easy (6th grade)"
+            elif flesch >= 70: level = "Fairly Easy (7th grade)"
+            elif flesch >= 60: level = "Standard (8-9th grade)"
+            elif flesch >= 50: level = "Fairly Difficult (10-12th grade)"
+            elif flesch >= 30: level = "Difficult (College)"
+            else: level = "Very Difficult (Graduate)"
+            return {
+                "flesch_reading_ease": round(flesch, 1),
+                "flesch_kincaid_grade": round(fk_grade, 1),
+                "reading_level": level,
+                "avg_syllables_per_word": round(total_syllables / n_words, 2),
+                "avg_words_per_sentence": round(n_words / n_sentences, 1),
+            }
+
+        elif action == "extract_tables":
+            # Extract all markdown tables from the document.
+            content = params.get("content", "")
+            lines = content.splitlines()
+            tables = []
+            current_table = []
+            in_table = False
+            for line in lines:
+                if "|" in line and line.strip().startswith("|"):
+                    current_table.append(line)
+                    in_table = True
+                else:
+                    if in_table and current_table:
+                        tables.append(current_table)
+                        current_table = []
+                    in_table = False
+            if current_table:
+                tables.append(current_table)
+            # Parse each table into headers + rows.
+            parsed = []
+            for table in tables:
+                headers = [h.strip() for h in table[0].split("|")[1:-1]]
+                rows = []
+                for row_line in table[2:]:  # skip header + separator
+                    rows.append([c.strip() for c in row_line.split("|")[1:-1]])
+                parsed.append({"headers": headers, "rows": rows, "n_rows": len(rows)})
+            return {"tables": parsed, "count": len(parsed)}
+
+        elif action == "add_page_break":
+            # Insert a page break marker.
+            content = params.get("content", "")
+            position = params.get("position", "end")  # end or line number
+            if position == "end":
+                result = content + "\n\n---\n<!-- PAGE BREAK -->\n"
+            else:
+                lines = content.splitlines()
+                lines.insert(int(position) - 1, "---\n<!-- PAGE BREAK -->")
+                result = "\n".join(lines)
+            return {"content": result}
+
+        elif action == "set_page_margins":
+            # Set page margins (stored as metadata).
+            content = params.get("content", "")
+            margins = params.get("margins", {})  # top, bottom, left, right in cm
+            margin_str = "  ".join(f"{k}: {v}cm" for k, v in margins.items())
+            result = f"<!-- PAGE MARGINS: {margin_str} -->\n{content}"
+            return {"content": result, "margins": margins}
+
+        elif action == "compare_docs":
+            # Compare two documents and show differences.
+            import difflib
+            text1 = params.get("content", "")
+            text2 = params.get("content2", "")
+            lines1 = text1.splitlines(keepends=True)
+            lines2 = text2.splitlines(keepends=True)
+            diff = list(difflib.unified_diff(lines1, lines2, lineterm=""))
+            added = sum(1 for l in diff if l.startswith("+ ") and not l.startswith("+++"))
+            removed = sum(1 for l in diff if l.startswith("- ") and not l.startswith("---"))
+            similarity = difflib.SequenceMatcher(None, text1, text2).ratio()
+            return {"diff": "".join(diff), "added": added, "removed": removed,
+                    "similarity": round(similarity, 4)}
 
         return {"error": f"unknown action: {action}"}
 
