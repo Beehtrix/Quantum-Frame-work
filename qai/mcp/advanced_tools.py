@@ -4755,3 +4755,468 @@ __all__ = [
     "ArchiveTool", "RegexTool", "DiffTool", "LogAnalysisTool",
     "APITesterTool", "VectorDBTool", "SecurityScannerTool",
 ]
+
+
+# ============================================================================
+# Remote MCP Connector — connect to external MCP servers
+# ============================================================================
+class RemoteMCPConnector(Tool):
+    """Connect to external MCP servers (like Composio, hosted MCP services).
+
+    The model can connect to REMOTE MCP servers — any server that speaks
+    the MCP JSON-RPC protocol over HTTP. This lets the model use tools
+    from external services (GitHub, Slack, Notion, Jira, etc.) without
+    writing custom integrations.
+
+    Provides:
+    - connect: register a remote MCP server URL
+    - list_tools: discover what tools the remote server offers
+    - call_tool: call a tool on the remote server
+    - disconnect: remove a registered server
+    - list_servers: show all connected remote servers
+    - health_check: test if a server is live
+    """
+
+    name = "remote_mcp"
+    description = "Connect to external MCP servers (Composio, hosted services) — discover tools, call remote tools"
+
+    _servers: dict = {}  # class-level: server_name -> {url, auth, tools}
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string",
+                               "enum": ["connect", "list_tools", "call_tool",
+                                        "disconnect", "list_servers", "health_check"],
+                               "description": "Remote MCP action"},
+                    "server_name": {"type": "string", "description": "Local name for the server"},
+                    "url": {"type": "string", "description": "Remote MCP server URL"},
+                    "auth_token": {"type": "string", "description": "Auth token (Bearer)"},
+                    "tool_name": {"type": "string", "description": "Tool to call on remote server"},
+                    "tool_args": {"type": "object", "description": "Arguments for the remote tool"},
+                },
+                "required": ["action"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        import urllib.request, urllib.error
+        action = params.get("action", "")
+
+        if action == "connect":
+            name = params.get("server_name", "")
+            url = params.get("url", "")
+            auth_token = params.get("auth_token", "")
+            if not name or not url:
+                return {"error": "server_name and url required"}
+            # Try to connect and discover tools.
+            try:
+                tools = self._rpc_call(url, "tools/list", {}, auth_token)
+                if "error" in tools:
+                    return tools
+                self._servers[name] = {
+                    "url": url, "auth_token": auth_token,
+                    "tools": tools.get("result", {}).get("tools", []),
+                }
+                return {"ok": True, "server": name, "url": url,
+                        "tools_available": len(self._servers[name]["tools"])}
+            except Exception as e:
+                return {"error": f"failed to connect to {url}: {e}"}
+
+        elif action == "list_tools":
+            name = params.get("server_name", "")
+            if name not in self._servers:
+                return {"error": f"server {name!r} not connected"}
+            return {"tools": self._servers[name]["tools"]}
+
+        elif action == "call_tool":
+            name = params.get("server_name", "")
+            tool_name = params.get("tool_name", "")
+            tool_args = params.get("tool_args", {})
+            if name not in self._servers:
+                return {"error": f"server {name!r} not connected"}
+            server = self._servers[name]
+            result = self._rpc_call(server["url"], "tools/call",
+                                     {"name": tool_name, "arguments": tool_args},
+                                     server["auth_token"])
+            return result
+
+        elif action == "disconnect":
+            name = params.get("server_name", "")
+            if name in self._servers:
+                del self._servers[name]
+                return {"ok": True, "disconnected": name}
+            return {"error": f"server {name!r} not connected"}
+
+        elif action == "list_servers":
+            return {"servers": {name: {"url": s["url"],
+                    "tools_count": len(s["tools"])}
+                    for name, s in self._servers.items()},
+                    "count": len(self._servers)}
+
+        elif action == "health_check":
+            name = params.get("server_name", "")
+            url = params.get("url")
+            if url:
+                check_url = url
+            elif name in self._servers:
+                check_url = self._servers[name]["url"]
+            else:
+                return {"error": "server_name or url required"}
+            try:
+                result = self._rpc_call(check_url, "ping", {})
+                return {"alive": "error" not in result, "url": check_url}
+            except Exception:
+                return {"alive": False, "url": check_url}
+
+        return {"error": f"unknown action: {action}"}
+
+    def _rpc_call(self, url: str, method: str, params: dict,
+                   auth_token: str = "") -> dict:
+        """Make a JSON-RPC 2.0 call to a remote MCP server."""
+        payload = json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        }).encode()
+        req = urllib.request.Request(url, data=payload, method="POST")
+        req.add_header("Content-Type", "application/json")
+        if auth_token:
+            req.add_header("Authorization", f"Bearer {auth_token}")
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            result = json.loads(resp.read().decode())
+            return {"result": result.get("result", {})} if "result" in result else result
+
+
+# ============================================================================
+# RAG Service — Retrieval-Augmented Generation
+# ============================================================================
+class RAGService(Tool):
+    """RAG service using the vector DB for retrieval.
+
+    Provides: add documents, search, generate with context, chunk, embed.
+    """
+    name = "rag"
+    description = "Retrieval-Augmented Generation: add docs, search, generate with context"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string",
+                               "enum": ["add_documents", "chunk", "embed",
+                                        "search", "generate_with_context",
+                                        "clear", "stats"],
+                               "description": "RAG action"},
+                    "store": {"type": "string", "description": "RAG store name"},
+                    "documents": {"type": "array", "description": "Documents to add (strings)"},
+                    "text": {"type": "string", "description": "Text to chunk or embed"},
+                    "chunk_size": {"type": "integer", "description": "Chunk size in chars (default 500)"},
+                    "query": {"type": "string", "description": "Search query"},
+                    "k": {"type": "integer", "description": "Top-k results"},
+                    "prompt": {"type": "string", "description": "Question for generate_with_context"},
+                },
+                "required": ["action"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        action = params.get("action", "")
+        store_name = params.get("store", "default")
+
+        # Get or create the vector DB.
+        vdb = VectorDBTool()
+        store_key = f"rag_{store_name}"
+
+        if action == "chunk":
+            # Split text into chunks.
+            text = params.get("text", "")
+            chunk_size = params.get("chunk_size", 500)
+            overlap = params.get("overlap", 50)
+            if not text:
+                return {"error": "text required"}
+            chunks = []
+            start = 0
+            while start < len(text):
+                end = start + chunk_size
+                chunk = text[start:end]
+                # Try to break at a sentence boundary.
+                last_period = chunk.rfind(".")
+                if last_period > chunk_size // 2:
+                    end = start + last_period + 1
+                    chunk = text[start:end]
+                chunks.append(chunk.strip())
+                start = end - overlap if overlap < chunk_size else end
+            return {"chunks": chunks, "count": len(chunks),
+                    "avg_chunk_size": round(sum(len(c) for c in chunks) / max(len(chunks), 1))}
+
+        elif action == "embed":
+            # Create a simple embedding for text (hash-based).
+            text = params.get("text", "")
+            dim = params.get("dim", 64)
+            if not text:
+                return {"error": "text required"}
+            import hashlib
+            # Hash-based embedding: deterministic, no ML model needed.
+            words = text.lower().split()
+            vec = np.zeros(dim, dtype=np.float64)
+            for word in words:
+                h = int(hashlib.md5(word.encode()).hexdigest(), 16)
+                idx = h % dim
+                vec[idx] += 1.0
+            # Normalize.
+            norm = np.linalg.norm(vec)
+            if norm > 0:
+                vec /= norm
+            return {"embedding": vec.tolist(), "dim": dim}
+
+        elif action == "add_documents":
+            docs = params.get("documents", [])
+            chunk_size = params.get("chunk_size", 500)
+            if not docs:
+                return {"error": "documents required (list of strings)"}
+            added = 0
+            for doc in docs:
+                # Chunk the document.
+                chunks_result = self.execute({
+                    "action": "chunk", "text": doc, "chunk_size": chunk_size})
+                for chunk in chunks_result.get("chunks", []):
+                    # Embed the chunk.
+                    embed_result = self.execute({
+                        "action": "embed", "text": chunk})
+                    # Store in vector DB.
+                    vdb_result = vdb.execute({
+                        "action": "insert", "store": store_key,
+                        "vector": embed_result["embedding"],
+                        "metadata": {"text": chunk, "source": doc[:100]}})
+                    added += 1
+            return {"ok": True, "added": added, "store": store_name,
+                    "n_chunks": added}
+
+        elif action == "search":
+            query = params.get("query", "")
+            k = params.get("k", 5)
+            if not query:
+                return {"error": "query required"}
+            # Embed the query.
+            embed_result = self.execute({"action": "embed", "text": query})
+            # Search the vector DB.
+            search_result = vdb.execute({
+                "action": "search", "store": store_key,
+                "query": embed_result["embedding"], "k": k})
+            # Format results with text.
+            results = []
+            for r in search_result.get("results", []):
+                results.append({
+                    "score": r["score"],
+                    "text": r.get("metadata", {}).get("text", ""),
+                    "source": r.get("metadata", {}).get("source", ""),
+                })
+            return {"results": results, "count": len(results), "query": query}
+
+        elif action == "generate_with_context":
+            # Retrieve relevant context and build a prompt for generation.
+            query = params.get("prompt", params.get("query", ""))
+            k = params.get("k", 3)
+            if not query:
+                return {"error": "prompt required"}
+            # Search for relevant context.
+            search_result = self.execute({"action": "search", "query": query,
+                                           "store": store_name, "k": k})
+            if "error" in search_result:
+                return search_result
+            # Build the augmented prompt.
+            context_texts = [r["text"] for r in search_result.get("results", [])]
+            if not context_texts:
+                augmented_prompt = f"Question: {query}\n\nAnswer:"
+            else:
+                context_block = "\n\n".join(f"[{i+1}] {t}" for i, t in enumerate(context_texts))
+                augmented_prompt = (
+                    f"Answer the question using the provided context.\n\n"
+                    f"Context:\n{context_block}\n\n"
+                    f"Question: {query}\n\nAnswer:"
+                )
+            return {"augmented_prompt": augmented_prompt,
+                    "context_used": context_texts,
+                    "n_contexts": len(context_texts),
+                    "sources": [r.get("source", "") for r in search_result.get("results", [])]}
+
+        elif action == "clear":
+            vdb.execute({"action": "clear", "store": store_key})
+            return {"ok": True, "cleared": store_name}
+
+        elif action == "stats":
+            result = vdb.execute({"action": "list", "store": store_key})
+            return {"store": store_name, "n_chunks": result.get("size", 0)}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# ============================================================================
+# Code Review Tool — review code for quality, bugs, best practices
+# ============================================================================
+class CodeReviewTool(Tool):
+    """Code review tool.
+
+    Provides: review code for quality issues, security vulnerabilities,
+    best practice violations, suggest improvements.
+    """
+    name = "code_review"
+    description = "Review code for quality, security, best practices, suggest improvements"
+
+    def get_schema(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string",
+                               "enum": ["review", "generate_tests", "dependency_analysis",
+                                        "check_pep8"],
+                               "description": "Code review action"},
+                    "code": {"type": "string", "description": "Code to review"},
+                    "path": {"type": "string", "description": "File path (for project review)"},
+                },
+                "required": ["action"]
+            }
+        }
+
+    def execute(self, params: dict) -> dict:
+        action = params.get("action", "")
+        code = params.get("code", "")
+
+        if action == "review":
+            if not code:
+                return {"error": "code required"}
+            # Use SecurityScanner for vulnerabilities.
+            scanner = SecurityScannerTool()
+            security = scanner.execute({"action": "scan", "code": code})
+            # Use CodeTool for static analysis.
+            code_tool = CodeTool()
+            analysis = code_tool.execute({"action": "analyze", "code": code})
+            complexity = code_tool.execute({"action": "complexity", "code": code})
+            unused = code_tool.execute({"action": "find_unused", "code": code})
+            dead = code_tool.execute({"action": "find_dead_code", "code": code})
+
+            # Compile the review.
+            suggestions = []
+            if complexity.get("cyclomatic_complexity", 0) > 10:
+                suggestions.append({
+                    "type": "complexity",
+                    "message": f"Cyclomatic complexity is {complexity['cyclomatic_complexity']} (>10). Consider breaking into smaller functions."})
+            for issue in analysis.get("issues", []):
+                suggestions.append({"type": issue["type"],
+                                    "message": issue["message"],
+                                    "line": issue["line"]})
+            for s in unused.get("unused_symbols", []):
+                suggestions.append({"type": "unused_code",
+                                    "message": f"'{s}' is defined but never used."})
+            for d in dead.get("dead_code", []):
+                suggestions.append({"type": "dead_code",
+                                    "message": f"Line {d['line']}: unreachable code after '{d['after']}'."})
+            for f in security.get("findings", []):
+                suggestions.append({"type": "security",
+                                    "severity": f["severity"],
+                                    "message": f["message"],
+                                    "line": f["line"]})
+
+            score = 100
+            score -= len(security.get("findings", [])) * 10
+            score -= complexity.get("cyclomatic_complexity", 0) * 2
+            score -= len(analysis.get("issues", [])) * 5
+            score -= len(unused.get("unused_symbols", [])) * 3
+            score = max(score, 0)
+
+            return {
+                "score": score,
+                "grade": "A" if score >= 90 else "B" if score >= 75 else "C" if score >= 60 else "D" if score >= 40 else "F",
+                "n_suggestions": len(suggestions),
+                "suggestions": suggestions,
+                "security_findings": security.get("total", 0),
+                "cyclomatic_complexity": complexity.get("cyclomatic_complexity", 0),
+                "lines_of_code": complexity.get("lines_of_code", 0),
+            }
+
+        elif action == "generate_tests":
+            if not code:
+                return {"error": "code required"}
+            code_tool = CodeTool()
+            return code_tool.execute({"action": "extract", "code": code, "extract_type": "functions"})
+
+        elif action == "dependency_analysis":
+            if not code:
+                return {"error": "code required"}
+            try:
+                tree = ast.parse(code)
+            except SyntaxError as e:
+                return {"error": f"syntax error: {e}"}
+            imports = []
+            stdlib = {"os", "sys", "json", "math", "re", "time", "datetime",
+                       "typing", "collections", "itertools", "functools",
+                       "pathlib", "subprocess", "threading", "logging",
+                       "unittest", "abc", "io", "csv", "hashlib", "secrets"}
+            external = []
+            internal = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        root = alias.name.split(".")[0]
+                        imports.append({"name": alias.name, "line": node.lineno,
+                                        "type": "stdlib" if root in stdlib else "external"})
+                        if root not in stdlib:
+                            external.append(root)
+                elif isinstance(node, ast.ImportFrom):
+                    root = (node.module or "").split(".")[0]
+                    imports.append({"name": node.module or "", "line": node.lineno,
+                                    "type": "stdlib" if root in stdlib else "external"})
+                    if root not in stdlib:
+                        external.append(root)
+            return {"imports": imports,
+                    "stdlib_count": sum(1 for i in imports if i["type"] == "stdlib"),
+                    "external_count": sum(1 for i in imports if i["type"] == "external"),
+                    "external_packages": sorted(set(external)),
+                    "n_imports": len(imports)}
+
+        elif action == "check_pep8":
+            code_tool = CodeTool()
+            formatted = code_tool.execute({"action": "format", "code": code})
+            return {"original": code, "formatted": formatted.get("formatted", code),
+                    "changed": formatted.get("changed", False)}
+
+        return {"error": f"unknown action: {action}"}
+
+
+# Register all new tools.
+tool_registry.register_class("remote_mcp", RemoteMCPConnector)
+tool_registry.register_class("rag", RAGService)
+tool_registry.register_class("code_review", CodeReviewTool)
+
+
+# Final __all__.
+__all__ = [
+    # v1.9.1 tools
+    "DocumentTool", "CodeTool", "DataTool", "WebTool",
+    "ImageTool", "ToolMakerTool",
+    # v1.9.2 tools
+    "FileSystemTool", "ProcessTool", "TestingTool",
+    "NotifyTool", "ChartTool", "PDFTool",
+    # v1.9.3 services
+    "GitService", "DatabaseService", "SchedulerService", "MLService",
+    # v1.9.4 services
+    "EncryptionService", "ConfigService", "HTTPClientService",
+    "SSHService", "CloudStorageService", "EmailService",
+    # v1.9.5 tools
+    "ArchiveTool", "RegexTool", "DiffTool", "LogAnalysisTool",
+    "APITesterTool", "VectorDBTool", "SecurityScannerTool",
+    # v1.10.2 tools
+    "RemoteMCPConnector", "RAGService", "CodeReviewTool",
+]
