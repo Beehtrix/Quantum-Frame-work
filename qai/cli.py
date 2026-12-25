@@ -12,12 +12,14 @@ import sys
 import numpy as np
 
 
-def _load_exported_model_metadata(path):
+def _load_exported_model_metadata(path, allow_pickle=False):
     """Read metadata from a model file for `list`/`info`.
 
     Supports the JSON export written by ``Model.export``, zipped ``.qmodel``
-    bundles written by ``save_bundle``, and pickle-based ``.qmodel`` files
-    written by ``Model.save``.
+    bundles written by ``save_bundle``, and -- only with ``allow_pickle=True``
+    (explicit user trust, e.g. ``--allow-pickle``) -- pickle-based ``.qmodel``
+    files written by ``Model.save``. Metadata inspection must not unpickle
+    untrusted files by default.
     """
     import zipfile
 
@@ -31,11 +33,16 @@ def _load_exported_model_metadata(path):
         start = f.read(1)
 
     if start == b"\x80":
-        # Pickle-based .qmodel written by Model.save(); Model.load applies the
-        # pickle-safety scan before unpickling.
+        # Pickle-based .qmodel written by Model.save(). Unpickling executes code
+        # from the file, so only do it when the caller explicitly trusts it.
+        if not allow_pickle:
+            raise ValueError(
+                f"Refusing to unpickle {path}: pickle-based .qmodel files can execute code. "
+                "Use a zipped bundle or JSON export, or pass --allow-pickle if you trust this file."
+            )
         import qai
 
-        model = qai.Model.load(path)
+        model = qai.load_model(path, allow_pickle=True)
         technique = getattr(model, "technique", None)
         meta = {
             "technique": getattr(model, "technique_name", "?"),
@@ -52,12 +59,13 @@ def _load_exported_model_metadata(path):
 
 def cmd_models_list(args):
     directory = args.directory or "."
+    allow_pickle = getattr(args, "allow_pickle", False)
     found = []
     for fname in sorted(os.listdir(directory)):
         if fname.endswith(".json") or fname.endswith(".qmodel"):
             full_path = os.path.join(directory, fname)
             try:
-                meta = _load_exported_model_metadata(full_path)
+                meta = _load_exported_model_metadata(full_path, allow_pickle=allow_pickle)
                 found.append((fname, meta.get("technique", "?"), os.path.getsize(full_path)))
             except Exception:
                 continue  # not a real qai model, skip silently -- matches real tools ignoring unrelated files
@@ -73,7 +81,7 @@ def cmd_models_list(args):
 
 
 def cmd_info(args):
-    meta = _load_exported_model_metadata(args.path)
+    meta = _load_exported_model_metadata(args.path, allow_pickle=getattr(args, "allow_pickle", False))
     print(f"technique: {meta.get('technique')}")
     print(f"params: {meta.get('params')}")
     if "w" in meta:
@@ -273,9 +281,19 @@ def build_parser():
     models_sub = models_parser.add_subparsers(dest="models_command")
     list_parser = models_sub.add_parser("list", help="list local qai models")
     list_parser.add_argument("directory", nargs="?", default=".")
+    list_parser.add_argument(
+        "--allow-pickle",
+        action="store_true",
+        help="unpickle legacy .qmodel files (only if you trust them)",
+    )
 
     info_parser = subparsers.add_parser("info", help="show info about a model file")
     info_parser.add_argument("path")
+    info_parser.add_argument(
+        "--allow-pickle",
+        action="store_true",
+        help="unpickle a legacy .qmodel file (only if you trust it)",
+    )
 
     run_parser = subparsers.add_parser("run", help="run a real prediction from a model file")
     run_parser.add_argument("path")
